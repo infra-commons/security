@@ -16,18 +16,27 @@ name: Dependabot auto-merge (reusable)
 #
 # Majors are NEVER auto-merged (they stay manual), matching the health-check lane.
 #
-# Caller pattern (per repo — this is the whole file):
+# Caller pattern (per repo — this is the whole file). Every line of the
+# trigger, permissions and `if:` below is load-bearing; keep them all:
 #   name: Dependabot auto-merge
 #   on:
 #     pull_request_target:            # NOT pull_request — needs the base-repo
-#                                     # write token to enable auto-merge. This
-#                                     # workflow never checks out or runs PR code.
-#   permissions:
-#     contents: write
-#     pull-requests: write
+#       types: [opened, synchronize, reopened]  # write token to enable auto-merge.
+#                                     # This workflow never checks out or runs PR code.
+#   permissions: {}                   # nothing at workflow level
 #   jobs:
 #     auto-merge:
-#       uses: infra-commons/security/.github/workflows/dependabot-auto-merge-reusable.yml@dependabot-auto-merge/v1
+#       # Dependabot opened the PR AND triggered this run, so a human push to a
+#       # Dependabot branch (actor = that human) never arms auto-merge.
+#       if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+#       permissions:
+#         contents: write
+#         pull-requests: write
+#       uses: infra-commons/security/.github/workflows/dependabot-auto-merge-reusable.yml@<SHA>  # dependabot-auto-merge/v1
+#
+# NOT for a repo whose default branch requires a review: this lane cannot
+# approve, so there it arms auto-merge and then waits for a human. Use the
+# daily health-check lane with an approver App there instead.
 #
 # One-time repo setting: "Allow auto-merge" must be ON, or `gh pr merge --auto`
 # errors (the caller then simply does nothing and the PR waits for a human).
@@ -53,8 +62,10 @@ on:
 jobs:
   auto-merge:
     name: Enable auto-merge for minor/patch Dependabot PRs
-    # Cheap pre-filter: only Dependabot-authored PRs are ever eligible.
-    if: ${{ github.event.pull_request.user.login == 'dependabot[bot]' }}
+    # Only Dependabot-authored PRs are eligible, and only when Dependabot itself
+    # triggered the run. The caller carries the same guard; it is repeated here
+    # so a caller missing it still fails closed.
+    if: ${{ github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # The workflow-level `permissions: {}` zeroes every job by default, so grant
