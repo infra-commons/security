@@ -40,6 +40,12 @@ inputs:
     description: "Diagnose only — no re-runs, no issues filed, no PR approvals"
     required: false
     default: "false"
+  dependabot-only:
+    description: >-
+      Run only the Dependabot triage: no failed-run triage, re-runs, issues or
+      autofix PRs. For repos that want the merge lane alone.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -69,17 +75,21 @@ runs:
         LOOKBACK_HOURS:    ${{ inputs.lookback-hours }}
         MERGE_DEPENDABOT:  ${{ inputs.merge-dependabot }}
         DRY_RUN:           ${{ inputs.dry-run }}
+        DEPENDABOT_ONLY:   ${{ inputs.dependabot-only }}
       run: |
         MERGE_FLAG=""
         [ "$MERGE_DEPENDABOT" = "false" ] && MERGE_FLAG="--no-merge-dependabot"
         DRY_RUN_FLAG=""
         [ "$DRY_RUN" = "true" ] && DRY_RUN_FLAG="--dry-run"
+        ONLY_FLAG=""
+        [ "$DEPENDABOT_ONLY" = "true" ] && ONLY_FLAG="--dependabot-only"
         python3 "$GITHUB_ACTION_PATH/health-check.py" \
           --repo          "$REPO" \
           --run-url       "$RUN_URL" \
           --lookback-hours "$LOOKBACK_HOURS" \
           $MERGE_FLAG \
-          $DRY_RUN_FLAG
+          $DRY_RUN_FLAG \
+          $ONLY_FLAG
 
     - name: Upload results artifact
       if: always()
