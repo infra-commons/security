@@ -119,7 +119,7 @@ jobs:
       - name: Mint approver App token
         id: approver
         if: ${{ env.HAS_APPROVER_APP == 'true' }}
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.approve_app_id }}
           private-key: ${{ secrets.approve_app_private_key }}
@@ -127,7 +127,7 @@ jobs:
       # Wrapped as a composite, SHA-pinned like every own-composite ref inside a reusable
       # (infra-commons/meta#1779; README "Reusables' internal composite pins"). A fix to the
       # eligibility logic ships by bumping this SHA in a PR, then releasing.
-      - uses: infra-commons/security/.github/actions/auto-merge-churn@e7751aec94c4c124a7f71f73834cda7e7f676f98 # auto-merge-churn/v1 (v1.4.0)
+      - uses: infra-commons/security/.github/actions/auto-merge-churn@741617aafb4c13bd50cbb8edbdad07bda6a373a1 # auto-merge-churn/v1 (v1.4.0)
         with:
           # App token (can approve) when configured; otherwise GITHUB_TOKEN, which
           # can read/enable-auto-merge but fails soft on the approve.
