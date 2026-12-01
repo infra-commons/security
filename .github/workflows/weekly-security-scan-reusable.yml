@@ -368,7 +368,7 @@ jobs:
       - name: Mint a repo-scoped infra-repo installation token
         id: infra_token
         if: steps.infra_cred.outputs.mode == 'app'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ env.IAC_APP_ID }}
           private-key: ${{ secrets.PLATFORM_IAC_PRIVATE_KEY }}
@@ -408,7 +408,7 @@ jobs:
       - name: Mint a repo-scoped config-repo installation token
         id: cfg_token
         if: steps.cfg_cred.outputs.mode == 'app'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ env.CFG_APP_ID }}
           private-key: ${{ secrets.CLIENTS_CONFIG_PRIVATE_KEY }}
@@ -490,7 +490,7 @@ jobs:
       - name: Mint a repo-scoped infra-repo installation token
         id: infra_token
         if: steps.infra_cred.outputs.mode == 'app'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ env.IAC_APP_ID }}
           private-key: ${{ secrets.PLATFORM_IAC_PRIVATE_KEY }}
@@ -530,7 +530,7 @@ jobs:
       - name: Mint a repo-scoped config-repo installation token
         id: cfg_token
         if: steps.cfg_cred.outputs.mode == 'app'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ env.CFG_APP_ID }}
           private-key: ${{ secrets.CLIENTS_CONFIG_PRIVATE_KEY }}
@@ -603,7 +603,7 @@ jobs:
       - name: Mint a repo-scoped config-repo installation token
         id: cfg_token
         if: steps.cfg_cred.outputs.mode == 'app'
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ env.CFG_APP_ID }}
           private-key: ${{ secrets.CLIENTS_CONFIG_PRIVATE_KEY }}
@@ -725,7 +725,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: infra-commons/security/.github/actions/suppression-audit@2572c328912810e7df4a87e2e540776f47f484a8 # suppression-audit/v1 (v1.1.0)
+      - uses: infra-commons/security/.github/actions/suppression-audit@741617aafb4c13bd50cbb8edbdad07bda6a373a1 # suppression-audit/v1 (v1.1.0)
         with:
           github-token: ${{ github.token }}
           repo: ${{ github.repository }}
