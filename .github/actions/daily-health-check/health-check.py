@@ -1193,25 +1193,48 @@ def ensure_labels(repo: str) -> None:
             )
 
 
-def get_open_health_issues(repo: str) -> dict[str, int]:
-    """Return {workflow_name: issue_number} for open health-check issues."""
+_FAILED_JOB_RE = re.compile(r"^\*\*Failed job:\*\* `(.+?)`\s*$", re.MULTILINE)
+
+
+def get_open_health_issues(repo: str) -> dict[tuple[str, str | None], int] | None:
+    """Return {(run_name, job_name): issue_number} for open health-check issues.
+
+    The job comes from the body's `**Failed job:**` line, which every issue this
+    action has ever filed carries, so the title stays as it is and the issues
+    already open still match. A body without the line keys as job None, which
+    `_find_open_issue` treats as matching any job of that workflow.
+
+    None, NOT {}, when the list cannot be read: the caller must be able to tell
+    "no open issues" from "could not look", because only one of them is
+    licence to auto-close anything.
+    """
     try:
-        raw = subprocess.run(
+        proc = subprocess.run(
             ["gh", "issue", "list", "--repo", repo,
              "--label", _LABEL_HEALTH, "--state", "open",
-             "--json", "number,title", "--limit", "200"],
+             "--json", "number,title,body", "--limit", "200"],
             capture_output=True, text=True,
-        ).stdout
-        items = json.loads(raw or "[]")
+        )
+        if proc.returncode != 0:
+            return None
+        items = json.loads(proc.stdout or "[]")
+        if not isinstance(items, list):
+            return None
     except Exception:
-        return {}
+        return None
 
-    result: dict[str, int] = {}
+    result: dict[tuple[str, str | None], int] = {}
     for item in items:
-        m = re.search(r"\[health-check\] Workflow failure: (.+?)$", item["title"])
+        m = re.search(r"\[health-check\] Workflow failure: (.+?)$", item.get("title", ""))
         if m:
-            result[m.group(1).strip()] = item["number"]
+            j = _FAILED_JOB_RE.search(item.get("body") or "")
+            result[(m.group(1).strip(), j.group(1) if j else None)] = item["number"]
     return result
+
+
+def _find_open_issue(open_issues: dict, run_name: str, job_name: str) -> int | None:
+    """The open issue for this workflow+job, else a legacy job-less one for it."""
+    return open_issues.get((run_name, job_name)) or open_issues.get((run_name, None))
 
 
 def file_or_update_issue(
@@ -1227,6 +1250,7 @@ def file_or_update_issue(
     health_run_url: str,
     evidence: dict | None = None,
     rerun_suppressed_reason: str = "",
+    earlier_runs: list[str] | tuple[str, ...] = (),
 ) -> int:
     severity   = diagnosis.get("severity", "medium")
     root_cause = diagnosis.get("root_cause", "")
@@ -1247,6 +1271,13 @@ def file_or_update_issue(
 
     notes_block = ("\n" + "\n".join(f"> {n}" for n in notes) + "\n") if notes else ""
 
+    # Older red runs of the same job, folded into this one report: named, so the
+    # collapse never makes a failure disappear.
+    earlier_line = (
+        f"**Also red in this window:** {len(earlier_runs)} earlier run(s) of this "
+        f"job: {', '.join(earlier_runs)}\n"
+    ) if earlier_runs else ""
+
     # Evidence before interpretation: the measured facts sit ABOVE the diagnosis,
     # so a reader who stops after the first section has the falsifiable half.
     evidence_block = _render_evidence(evidence) if evidence else ""
@@ -1266,6 +1297,7 @@ def file_or_update_issue(
         f"**Failed job:** `{job_name}`\n"
         f"**Failing step:** `{failing_step}`\n"
         f"**Run:** {run_link}\n"
+        f"{earlier_line}"
         f"{notes_block}\n"
         f"{evidence_block}"
         f"### Claude diagnosis\n\n"
@@ -1295,6 +1327,7 @@ def file_or_update_issue(
         # be absent from almost every report anyone actually reads.
         comment = (
             f"**Still failing on {today}** — run: {run_link}\n\n"
+            + (earlier_line + "\n" if earlier_line else "") +
             f"{evidence_block}"
             f"**Diagnosis:** {root_cause}\n\n"
             f"**Fix:** {fix}"
@@ -1325,7 +1358,7 @@ def file_or_update_issue(
 
 def auto_close_resolved_issues(
     repo: str,
-    open_issues: dict[str, int],
+    open_issues: dict[tuple[str, str | None], int],
     still_failing: set[str],
     latest_success: dict[str, datetime],
     health_run_url: str,
@@ -1344,7 +1377,9 @@ def auto_close_resolved_issues(
     the issue body promises ("auto-closes when the workflow passes again").
     """
     closed = 0
-    for workflow_name, number in open_issues.items():
+    # Keyed (run name, job); a success is per RUN, so every job's issue for a
+    # workflow that passed again closes together.
+    for (workflow_name, _job), number in open_issues.items():
         if workflow_name in still_failing:
             continue
         success_ts = latest_success.get(workflow_name)
@@ -1882,6 +1917,13 @@ def triage_failed_runs(
     if not dry_run:
         ensure_labels(repo)
     open_issues = get_open_health_issues(repo)
+    if open_issues is None:
+        # Fail CLOSED: an unreadable search must cost a duplicate, never a dropped
+        # failure. Filing proceeds as if nothing were open; auto-close has nothing
+        # it may close against. The in-pass grouping below still holds.
+        print("::warning::Could not read open health-check issues — filing without "
+              "dedupe against existing issues this pass.")
+        open_issues = {}
 
     # Auto-close BEFORE the early return. Previously this lived after it, so on a
     # fully green day the function returned early and nothing was ever closed --
@@ -1909,7 +1951,33 @@ def triage_failed_runs(
 
     filed = updated = rerun = autofix_pr = 0
 
-    for run in all_runs:
+    # One report per (run name, failing job), not per run. A job red for weeks,
+    # seen by a check re-enabled with a backlog, is N red runs of ONE failure:
+    # triaging each filed N identical issues in one pass (solution-template
+    # #804-#810). Newest first, so the run triaged is the most recent one; the
+    # older runs of the same job are named on its issue, not dropped.
+    groups: dict[tuple[str, str], dict] = {}
+    for run in sorted(all_runs, key=lambda r: r["_ts"], reverse=True):
+        jobs_data = _gh_api(f"/repos/{repo}/actions/runs/{run['databaseId']}/jobs") or {}
+        failing_job = next(
+            (j for j in jobs_data.get("jobs", []) if j.get("conclusion") == "failure"),
+            None,
+        )
+        if not failing_job:
+            print(f"\n  {run['name']} (run #{run['databaseId']}): no failing job "
+                  f"found — skipping.")
+            continue
+        key = (run["name"], failing_job["name"])
+        if key in groups:
+            groups[key]["earlier"].append(run["url"])
+            print(f"  Same job as a newer red run, folded into its report: "
+                  f"{key[0]} / {key[1]} (run #{run['databaseId']})")
+            continue
+        groups[key] = {"run": run, "job": failing_job, "earlier": []}
+
+    for group in groups.values():
+        run           = group["run"]
+        failing_job   = group["job"]
         run_id        = run["databaseId"]
         # Run name: identifies the issue, and carries the client slug.
         workflow_name = run["name"]
@@ -1918,15 +1986,6 @@ def triage_failed_runs(
         run_link      = run["url"]
 
         print(f"\n  Triaging: {workflow_name} (run #{run_id})")
-
-        jobs_data = _gh_api(f"/repos/{repo}/actions/runs/{run_id}/jobs") or {}
-        jobs = jobs_data.get("jobs", [])
-        failing_job = next(
-            (j for j in jobs if j.get("conclusion") == "failure"), None
-        )
-        if not failing_job:
-            print("    No failing job found — skipping.")
-            continue
 
         job_id       = failing_job["id"]
         job_name     = failing_job["name"]
@@ -2042,7 +2101,7 @@ def triage_failed_runs(
 
         # ── Tier 3: Complex or mechanical-but-unfixable — file issue ──────
         # Always file/update an issue so failures are tracked regardless of tier.
-        existing = open_issues.get(workflow_name)
+        existing = _find_open_issue(open_issues, workflow_name, job_name)
         if not dry_run:
             issue_num = file_or_update_issue(
                 repo=repo,
@@ -2057,6 +2116,7 @@ def triage_failed_runs(
                 health_run_url=health_run_url,
                 evidence=evidence,
                 rerun_suppressed_reason=rerun_suppressed_reason,
+                earlier_runs=group["earlier"],
             )
             if existing:
                 print(f"    → Updated issue #{issue_num}")
