@@ -3,8 +3,9 @@
 
 For each open Dependabot PR:
   - Minor/patch bumps and SHA-pin updates → approve + enable auto-merge, unless
-    a check is failing or the PR touches .github/workflows/ (left for human
-    review either way — see triage_dependabot_prs())
+    a check is failing or still running, or the PR touches .github/workflows/
+    with anything but an all-Dependabot infra-commons `uses:` ref move (left for
+    human review either way — see triage_dependabot_prs(), meta#2014)
   - Major version bumps → skip (leave for human review)
 
 For each failed scheduled or workflow_dispatch run (last LOOKBACK_HOURS):
@@ -1402,7 +1403,7 @@ def _pr_files_and_checks(repo: str, number: int) -> tuple[dict | None, str]:
     skipped.
     """
     rc, raw, err = _gh_capture("pr", "view", str(number), "--repo", repo,
-                               "--json", "files,statusCheckRollup")
+                               "--json", "files,statusCheckRollup,commits,headRefOid")
     if rc != 0 or not raw:
         return None, err or "gh produced no output"
     try:
@@ -1450,6 +1451,102 @@ def _touches_workflow_files(files) -> bool:
                for f in (files or []))
 
 
+_PENDING_STATES = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
+
+
+def _has_pending_check(rollup) -> bool:
+    """True if any check has not finished. `--auto` waits only on REQUIRED checks,
+    and most infra-commons repos require none, so arming auto-merge while CI still
+    runs would merge before CI says anything (infra-commons/meta#2014). The next
+    daily run picks the PR up."""
+    for check in rollup or []:
+        status = (check.get("status") or "").upper()
+        if status and status != "COMPLETED":
+            return True
+        if (check.get("state") or "").upper() in _PENDING_STATES:
+            return True
+    return False
+
+
+# A Dependabot PR may touch `.github/workflows/` only by moving the ref of a
+# first-party reusable/composite: `uses: infra-commons/<repo>/<path>@<ref>` plus its
+# trailing version comment (infra-commons/meta#2014, operator decision 2026-11-30).
+# Anything else in a workflow file keeps the self-privilege-escalation skip.
+_IC_USES_RE = re.compile(
+    r"^(?P<lead>\s*(?:-\s+)?uses:\s+)(?P<path>infra-commons/[A-Za-z0-9._-]+/[^@\s]+)"
+    r"@(?P<ref>[A-Za-z0-9._/-]+)(?P<tail>\s+#.*)?\s*$")
+_COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)?\s*$")
+_FILES_PAGE = 100
+
+
+def _comment_major(tail: str | None) -> int | None:
+    m = _COMMENT_VER_RE.search(tail or "")
+    return int(m.group(1)) if m else None
+
+
+def _patch_is_uses_only(patch: str) -> str | None:
+    """None if every changed line of one file's patch is an infra-commons `uses:`
+    ref move, else why not. Lines pair per hunk, so the only things allowed to
+    differ within a pair are the ref and its comment."""
+    hunks: list[tuple[list[str], list[str]]] = []
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            hunks.append(([], []))
+        elif not hunks or line.startswith("\\"):
+            continue
+        elif line.startswith("-"):
+            hunks[-1][0].append(line[1:])
+        elif line.startswith("+"):
+            hunks[-1][1].append(line[1:])
+    changed = [h for h in hunks if h[0] or h[1]]
+    if not changed:
+        return "the patch shows no changed lines"
+    for removed, added in changed:
+        if len(removed) != len(added):
+            return "a hunk adds or removes lines rather than replacing a ref"
+        for old, new in zip(removed, added):
+            mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
+            if not (mo and mn):
+                return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
+            if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
+                return f"a uses: line changes more than its ref ({mn['path']})"
+            a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
+            if a is not None and b is not None and b > a:
+                return f"major version bump in a pin comment (v{a} -> v{b})"
+    return None
+
+
+def _workflow_uses_only(repo: str, number: int, commits) -> str | None:
+    """None when a workflow-touching Dependabot PR is eligible, else why not.
+
+    Fails closed: a commit Dependabot did not author, an unreadable diff, a file
+    list that may be truncated, or a workflow file without a patch all leave the
+    PR for a human."""
+    authors = {(a.get("login") or "")
+               for c in (commits or []) for a in (c.get("authors") or [])}
+    if authors != {"dependabot[bot]"}:
+        return "not every commit on the PR is Dependabot's"
+    rc, raw, err = _gh_capture("api", f"repos/{repo}/pulls/{number}/files?per_page={_FILES_PAGE}")
+    try:
+        files = json.loads(raw) if rc == 0 and raw else None
+    except json.JSONDecodeError:
+        files = None
+    if not isinstance(files, list):
+        return f"the diff could not be read ({(err or 'no output').strip()[:80]})"
+    if len(files) >= _FILES_PAGE:
+        return "too many changed files to read the diff in one page"
+    for f in files:
+        name = f.get("filename") or ""
+        if not name.startswith(".github/workflows/"):
+            continue
+        if f.get("status") != "modified" or not f.get("patch"):
+            return f"{name} is not a plain modification with a readable patch"
+        why = _patch_is_uses_only(f["patch"])
+        if why:
+            return f"{name}: {why}"
+    return None
+
+
 def total_skip_warning(dep: dict) -> str:
     """A line for the digest when EVERY Dependabot PR skipped as unreadable, else "".
 
@@ -1462,7 +1559,8 @@ def total_skip_warning(dep: dict) -> str:
     """
     seen = sum(dep.get(k, 0) for k in (
         "approved", "already_approved", "skipped_major", "skipped_unreadable",
-        "skipped_workflow_files", "skipped_failing_checks", "errors"))
+        "skipped_workflow_files", "skipped_failing_checks", "skipped_pending_checks",
+        "errors"))
     if not dep.get("skipped_unreadable") or dep["skipped_unreadable"] != seen:
         return ""
     return ("  WARNING: every open Dependabot PR was unreadable - a permission gap, "
@@ -1484,6 +1582,7 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
 
     approved = skipped_major = errors = already_approved = 0
     skipped_unreadable = skipped_workflow_files = skipped_failing_checks = 0
+    skipped_pending_checks = 0
 
     # The approve must run as a distinct identity — the Actions GITHUB_TOKEN is
     # forbidden from approving PRs. None when no approver App is wired (approve
@@ -1519,15 +1618,25 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
             skipped_unreadable += 1
             continue
 
+        head_sha = data.get("headRefOid") or ""
         if _touches_workflow_files(data.get("files")):
-            print(f"  SKIP #{number}: touches .github/workflows/ — same "
-                  f"exclusion auto-merge-churn applies; needs manual review")
-            skipped_workflow_files += 1
-            continue
+            why = (_workflow_uses_only(repo, number, data.get("commits")) if head_sha
+                   else "no head commit was reported")
+            if why:
+                print(f"  SKIP #{number}: touches .github/workflows/ and {why}; "
+                      f"needs manual review")
+                skipped_workflow_files += 1
+                continue
+            print(f"  #{number}: its workflow change is an infra-commons pin bump only")
 
         if _has_failing_check(data.get("statusCheckRollup")):
             print(f"  SKIP #{number}: a check is failing — leaving for manual review")
             skipped_failing_checks += 1
+            continue
+
+        if _has_pending_check(data.get("statusCheckRollup")):
+            print(f"  SKIP #{number}: a check is still running — the next run picks it up")
+            skipped_pending_checks += 1
             continue
 
         if dry_run:
@@ -1555,7 +1664,9 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
             continue
 
         try:
-            _gh("pr", "merge", str(number), "--repo", repo, "--auto", "--squash",
+            # Bound to the commit whose diff and checks were read above.
+            pin = ("--match-head-commit", head_sha) if head_sha else ()
+            _gh("pr", "merge", str(number), "--repo", repo, "--auto", "--squash", *pin,
                 env=approve_env)
             print("    → auto-merge enabled")
         except subprocess.CalledProcessError as exc:
@@ -1570,6 +1681,7 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
         "skipped_unreadable": skipped_unreadable,
         "skipped_workflow_files": skipped_workflow_files,
         "skipped_failing_checks": skipped_failing_checks,
+        "skipped_pending_checks": skipped_pending_checks,
         "errors": errors,
     }
 
@@ -1981,6 +2093,9 @@ def main() -> None:
     parser.add_argument("--merge-dependabot",    action="store_true", default=True)
     parser.add_argument("--no-merge-dependabot", dest="merge_dependabot", action="store_false")
     parser.add_argument("--dry-run",        action="store_true")
+    # The Dependabot triage alone: no failed-run triage, re-runs, issues or autofix
+    # PRs. For repos that want only the merge lane (infra-commons, meta#2014).
+    parser.add_argument("--dependabot-only", action="store_true")
     args = parser.parse_args()
 
     print(
@@ -2009,12 +2124,18 @@ def main() -> None:
             f"skipped_unreadable={dep['skipped_unreadable']} | "
             f"skipped_workflow_files={dep['skipped_workflow_files']} | "
             f"skipped_failing_checks={dep['skipped_failing_checks']} | "
+            f"skipped_pending_checks={dep['skipped_pending_checks']} | "
             f"errors={dep['errors']}"
         )
         warning = total_skip_warning(dep)
         if warning:
             print(warning)
         print()
+
+    if args.dependabot_only:
+        Path("health-check-results.json").write_text(json.dumps(summary, indent=2))
+        print("Dependabot-only run complete.")
+        return
 
     print("── Auto-merged in last 24h ───────────────────────────────────────────")
     auto_merged = find_auto_merged_last_24h(args.repo, args.lookback_hours)
