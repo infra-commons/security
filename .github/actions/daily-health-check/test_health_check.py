@@ -152,7 +152,7 @@ def close_recorder(monkeypatch):
 def test_auto_close_closes_an_issue_whose_workflow_has_passed_again(close_recorder):
     n = hc.auto_close_resolved_issues(
         "o/r",
-        open_issues={STAGING_ROLLIQ_TEST: 885},
+        open_issues={(STAGING_ROLLIQ_TEST, "job"): 885},
         still_failing=set(),
         latest_success={STAGING_ROLLIQ_TEST: NOW - timedelta(hours=1)},
         health_run_url="u",
@@ -163,7 +163,7 @@ def test_auto_close_closes_an_issue_whose_workflow_has_passed_again(close_record
 def test_auto_close_leaves_an_issue_open_while_it_is_still_failing(close_recorder):
     n = hc.auto_close_resolved_issues(
         "o/r",
-        open_issues={STAGING_ROLLIQ_TEST: 885},
+        open_issues={(STAGING_ROLLIQ_TEST, "job"): 885},
         still_failing={STAGING_ROLLIQ_TEST},
         latest_success={STAGING_ROLLIQ_TEST: NOW - timedelta(hours=9)},
         health_run_url="u",
@@ -180,7 +180,7 @@ def test_auto_close_does_not_falsely_clear_a_workflow_that_simply_never_RAN(clos
     """
     n = hc.auto_close_resolved_issues(
         "o/r",
-        open_issues={STAGING_ROLLIQ_TEST: 885},
+        open_issues={(STAGING_ROLLIQ_TEST, "job"): 885},
         still_failing=set(),
         latest_success={},          # never ran, so never passed
         health_run_url="u",
@@ -192,7 +192,7 @@ def test_auto_close_is_per_client_so_one_clients_pass_cannot_close_anothers_issu
     """`release-staging.yml` is shared across clients; the run name is not."""
     n = hc.auto_close_resolved_issues(
         "o/r",
-        open_issues={STAGING_ROLLIQ_TEST: 885},
+        open_issues={(STAGING_ROLLIQ_TEST, "job"): 885},
         still_failing=set(),
         latest_success={STAGING_KIN: NOW - timedelta(hours=1)},  # a DIFFERENT client passed
         health_run_url="u",
@@ -221,7 +221,8 @@ def triage_harness(monkeypatch):
     monkeypatch.setattr(hc, "_collect_runs", fake_collect)
     monkeypatch.setattr(hc, "_gh", fake_gh)
     monkeypatch.setattr(hc, "ensure_labels", lambda repo: None)
-    monkeypatch.setattr(hc, "get_open_health_issues", lambda repo: dict(state["open_issues"]))
+    monkeypatch.setattr(hc, "get_open_health_issues", lambda repo: (
+        None if state["open_issues"] is None else dict(state["open_issues"])))
     monkeypatch.setattr(hc, "_gh_api", lambda path: {"jobs": [
         {"id": 1, "name": "job", "conclusion": "failure",
          "steps": [{"name": "step", "conclusion": "failure"}]}]})
@@ -230,9 +231,21 @@ def triage_harness(monkeypatch):
         "root_cause": "rc", "fix": "f", "severity": "high",
         "is_transient": False, "mechanical": False})
 
+    state["file_calls"] = []
+    state["diagnoses"] = 0
+
+    def fake_diagnose(*a, **k):
+        state["diagnoses"] += 1
+        return {"root_cause": "rc", "fix": "f", "severity": "high",
+                "is_transient": False, "mechanical": False}
+
+    monkeypatch.setattr(hc, "diagnose_with_claude", fake_diagnose)
+
     def fake_file(**kwargs):
-        state["filed"].append(kwargs["workflow_name"])
-        return 900
+        state["file_calls"].append(kwargs)
+        if not kwargs.get("existing_number"):
+            state["filed"].append(kwargs["workflow_name"])
+        return kwargs.get("existing_number") or 900
 
     monkeypatch.setattr(hc, "file_or_update_issue", fake_file)
     return state
@@ -285,7 +298,7 @@ def test_auto_close_still_runs_on_a_day_with_zero_failures(triage_harness):
     triage_harness["failures"] = []
     triage_harness["successes"] = [
         _run(1, STAGING_ROLLIQ_TEST, NOW - timedelta(hours=1))]
-    triage_harness["open_issues"] = {STAGING_ROLLIQ_TEST: 885}
+    triage_harness["open_issues"] = {(STAGING_ROLLIQ_TEST, "job"): 885}
 
     result = hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
 
@@ -300,7 +313,7 @@ def test_a_superseded_failure_also_gets_its_open_issue_closed(triage_harness):
         _run(1, STAGING_ROLLIQ_TEST, NOW - timedelta(hours=11))]
     triage_harness["successes"] = [
         _run(2, STAGING_ROLLIQ_TEST, NOW - timedelta(hours=10))]
-    triage_harness["open_issues"] = {STAGING_ROLLIQ_TEST: 885}
+    triage_harness["open_issues"] = {(STAGING_ROLLIQ_TEST, "job"): 885}
 
     result = hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
 
@@ -353,7 +366,7 @@ def test_the_file_lookup_falls_back_to_the_run_name_when_workflowName_is_absent(
 def test_dry_run_neither_files_nor_closes(triage_harness):
     triage_harness["failures"] = [
         _run(1, STAGING_ROLLIQ_TEST, NOW - timedelta(hours=2))]
-    triage_harness["open_issues"] = {STAGING_KIN: 999}
+    triage_harness["open_issues"] = {(STAGING_KIN, "job"): 999}
     triage_harness["successes"] = [
         _run(2, STAGING_KIN, NOW - timedelta(hours=1))]
 
@@ -361,6 +374,125 @@ def test_dry_run_neither_files_nor_closes(triage_harness):
 
     assert triage_harness["filed"] == []
     assert triage_harness["closed"] == []
+
+
+# ── One issue per failing job, not per failed run ──────────────────────────────
+#
+# solution-template #804-#810: one pass, seven red runs of a job red since
+# 2026-10-08, seven identical issues ten seconds apart. The open-issue map was
+# read once and never saw the issues the same pass had just filed.
+
+def _burst(n=7):
+    return [_run(100 + i, STAGING_ROLLIQ_TEST, NOW - timedelta(hours=i + 1))
+            for i in range(n)]
+
+
+def test_seven_red_runs_of_one_job_file_ONE_issue(triage_harness):
+    triage_harness["failures"] = _burst()
+
+    result = hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
+
+    assert result["filed"] == 1 and result["updated"] == 0
+    assert triage_harness["filed"] == [STAGING_ROLLIQ_TEST]
+    assert triage_harness["diagnoses"] == 1          # one diagnosis, not seven
+    (call,) = triage_harness["file_calls"]
+    # The NEWEST run is the one reported; the other six are named on it.
+    assert call["run_link"].endswith("/100")
+    assert len(call["earlier_runs"]) == 6
+    assert result["failures"] == 7
+
+
+def test_an_existing_open_issue_for_the_job_gets_a_comment_not_a_new_issue(triage_harness):
+    triage_harness["failures"] = _burst()
+    triage_harness["open_issues"] = {(STAGING_ROLLIQ_TEST, "job"): 42}
+
+    result = hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
+
+    assert result["filed"] == 0 and result["updated"] == 1
+    (call,) = triage_harness["file_calls"]
+    assert call["existing_number"] == 42
+
+
+def test_a_legacy_issue_without_a_job_line_still_matches(triage_harness):
+    triage_harness["failures"] = _burst(1)
+    triage_harness["open_issues"] = {(STAGING_ROLLIQ_TEST, None): 42}
+
+    hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
+
+    assert [c["existing_number"] for c in triage_harness["file_calls"]] == [42]
+
+
+def test_another_jobs_open_issue_does_not_absorb_this_job(triage_harness):
+    triage_harness["failures"] = _burst(1)
+    triage_harness["open_issues"] = {(STAGING_ROLLIQ_TEST, "other-job"): 42}
+
+    result = hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
+
+    assert result["filed"] == 1
+
+
+def test_two_different_failing_jobs_of_one_workflow_file_two_issues(triage_harness, monkeypatch):
+    triage_harness["failures"] = _burst(2)
+    monkeypatch.setattr(hc, "_gh_api", lambda path: {"jobs": [
+        {"id": 1, "name": "job-" + path.split("/")[-2], "conclusion": "failure",
+         "steps": []}]})
+
+    result = hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
+
+    assert result["filed"] == 2
+
+
+def test_an_unreadable_issue_search_fails_closed_still_ONE_issue_no_closes(triage_harness):
+    """Unreadable search => file as today. Never drop the failure; the in-pass
+    grouping still caps the burst at one issue, and nothing is auto-closed."""
+    triage_harness["failures"] = _burst()
+    triage_harness["successes"] = [_run(9, STAGING_KIN, NOW - timedelta(hours=1))]
+    triage_harness["open_issues"] = None
+
+    result = hc.triage_failed_runs("o/r", 25, "u", dry_run=False)
+
+    assert result["filed"] == 1
+    assert triage_harness["closed"] == []
+
+
+def _gh_issue_list(monkeypatch, *, returncode=0, stdout=""):
+    monkeypatch.setattr(hc.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=returncode, stdout=stdout, stderr=""))
+
+
+def test_get_open_health_issues_keys_on_workflow_and_the_body_s_failed_job(monkeypatch):
+    _gh_issue_list(monkeypatch, stdout=json.dumps([
+        {"number": 804, "title": "[health-check] Workflow failure: Spine drift",
+         "body": "## x\n\n**Repository:** `o/r`\n**Failed job:** `drift`\n"},
+        {"number": 5, "title": "[health-check] Workflow failure: Old", "body": "hand-edited"},
+        {"number": 6, "title": "unrelated", "body": ""},
+    ]))
+    assert hc.get_open_health_issues("o/r") == {
+        ("Spine drift", "drift"): 804, ("Old", None): 5}
+
+
+@pytest.mark.parametrize("returncode,stdout", [(1, ""), (0, "not json"), (0, "{}")])
+def test_get_open_health_issues_returns_None_when_it_cannot_read(monkeypatch, returncode, stdout):
+    _gh_issue_list(monkeypatch, returncode=returncode, stdout=stdout)
+    assert hc.get_open_health_issues("o/r") is None
+
+
+@pytest.mark.parametrize("existing", [None, 42])
+def test_earlier_runs_are_named_on_the_issue_and_on_the_comment(monkeypatch, existing):
+    sent = []
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: sent.append(a) or "https://x/issues/7")
+    monkeypatch.setattr(hc.subprocess, "run", lambda args, **k: sent.append(tuple(args)))
+
+    hc.file_or_update_issue(
+        repo="o/r", workflow_name="W", run_link="https://x/runs/3", job_name="j",
+        failing_step="s", diagnosis={"root_cause": "rc", "fix": "f"},
+        existing_number=existing, rerun_attempted=False, fix_pr_url=None,
+        health_run_url="u", earlier_runs=["https://x/runs/2", "https://x/runs/1"],
+    )
+
+    (args,) = sent
+    text = args[args.index("--body") + 1]
+    assert "2 earlier run(s) of this job: https://x/runs/2, https://x/runs/1" in text
 
 
 # ── Defect 5's second-order effect: the re-run tier could not fire ────────────
