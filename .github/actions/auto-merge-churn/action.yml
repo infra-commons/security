@@ -49,4 +49,7 @@ runs:
         PR_AUTHOR:     ${{ inputs.pr-author }}
         RUN_URL:       ${{ inputs.run-url }}
         ALLOWED_GLOBS: ${{ inputs.allowed-globs }}
+        # Who triggered this run: a Dependabot pin bump is eligible only when
+        # Dependabot both opened the PR and made the push being evaluated.
+        PR_ACTOR:      ${{ github.actor }}
       run: python3 "$GITHUB_ACTION_PATH/auto-merge-churn.py"
