@@ -15,9 +15,11 @@ This is DETECTION, not prevention. By the time this script runs, the merge has
 already landed on the default branch. Exit-1 on a CRITICAL makes the workflow
 run visibly red and demands attention, but it does not undo the commit.
 
-CRITICAL/HIGH findings are filed as individual GitHub issues; MEDIUM/LOW always roll
-into one rolling digest issue per repo, never one issue each (infra-commons/meta#1357).
-A run that files only HIGH and digest rows exits 0.
+CRITICAL/HIGH findings are filed as individual GitHub issues. MEDIUM/LOW never get one
+issue each (infra-commons/meta#1357), and since 2026-12-01 they open no issue at all by
+default: they go to a run artefact that the fleet security scan collects into the daily
+monitor-review issue (see write_digest_artifact). MEDIUM_LOW_DIGEST=issue keeps the
+older rolling digest issue per repo. A run that files only HIGH and digest rows exits 0.
 CRITICAL findings are also filed as issues and the workflow exits 1 — the run
 goes red so a post-merge CRITICAL cannot be silently ignored. The run also goes
 red when the post-merge pass produced no usable review (errored, empty, truncated,
@@ -51,6 +53,8 @@ Optional env vars:
                               reading PR-time review comments (see the ingest section).
   INGEST_PR_REVIEWS           "false" disables the PR-time review ingest below.
                               Anything else (or unset) leaves it on.
+  MEDIUM_LOW_DIGEST           "issue" keeps the rolling MEDIUM/LOW digest issue. Anything
+                              else (or unset) writes the run artefact instead.
 
 Findings come from TWO sources, merged into one candidate list:
   1. The PR-time adversarial-review comments already on the merged PR — BOTH
@@ -63,6 +67,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -1094,6 +1099,7 @@ def new_receipt() -> dict:
         "suppressed": 0,
         "filed": 0,
         "digested": 0,
+        "digest_to": "—",  # bounded: "artifact" or "issue", set in main()
         # Bounded: either the constant below or the fixed "ignored" variant set in main().
         "individual_scope": "CRITICAL+HIGH",
     }
@@ -1110,6 +1116,7 @@ _RECEIPT_ROWS = (
     ("suppressed", "Suppressed"),
     ("filed", "Issues filed"),
     ("digested", "Digested"),
+    ("digest_to", "MEDIUM/LOW written to"),
     ("individual_scope", "Individual issues"),
 )
 
@@ -1973,6 +1980,57 @@ def upsert_digest(
     return 1, len(added_rows)
 
 
+# ── MEDIUM/LOW run artefact (the default since 2026-12-01) ───────────────────────
+#
+# The rolling digest issue above was still one issue per repo, re-opened after every
+# close: 7 in rolliq-com in three days. The operator ruled (2026-12-01) that MEDIUM/LOW
+# findings go to the daily monitor-review issue instead and open nothing of their own.
+# This run cannot write there, because monitor-review holds no credential by design. So
+# it leaves a machine-readable artefact, and the fleet security scan (infra-commons/meta
+# scripts/security_scan.py) lists and reads it with the org App's actions read.
+# An artefact needs no token permission. A check run would, and the caller-capped job
+# token cannot be granted one. The composite uploads it as DIGEST_ARTIFACT_NAME.
+DIGEST_ARTIFACT_NAME = "security-digest-medium-low"
+
+
+def digest_mode(raw: str) -> str:
+    """"issue" keeps the legacy digest issue. Anything else is the artefact default."""
+    return "issue" if (raw or "").strip().lower() == "issue" else "artifact"
+
+
+def write_digest_artifact(findings: list[dict], repo: str, sha: str, run_url: str,
+                          open_issues: dict[str, dict]) -> int:
+    """Write the MEDIUM/LOW findings for the composite's upload step. Returns rows written.
+
+    A row already listed in a still-open legacy digest issue is skipped, so a repo moving
+    off the issue mode does not report its backlog again. Nothing is written for zero rows.
+    The composite's upload step is keyed on the `digest_path` output, so a clean run
+    uploads nothing.
+    """
+    legacy = existing_digest_keys((open_issues.get(DIGEST_TITLE) or {}).get("body") or "")
+    rows = [{"severity": f["severity"], "location": f["location"], "title": f["title"]}
+            for f in findings if (f["severity"], f["location"]) not in legacy]
+    if not rows:
+        print("  No new MEDIUM/LOW findings for the digest artefact.")
+        return 0
+    out_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "security-digest"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "digest.json").write_text(json.dumps({
+        "schema": 1, "repo": repo, "sha": sha, "run_url": run_url,
+        "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "findings": rows,
+    }, indent=2), encoding="utf-8")
+    output = os.environ.get("GITHUB_OUTPUT", "")
+    if output:
+        with open(output, "a", encoding="utf-8") as fh:
+            fh.write(f"digest_path={out_dir}\n")
+    _step_summary("### MEDIUM/LOW findings (rolled into the daily monitor review)\n\n"
+                  "| Severity | Location |\n| --- | --- |\n"
+                  + "\n".join(f"| {r['severity']} | `{r['location']}` |" for r in rows) + "\n")
+    print(f"  Wrote {len(rows)} MEDIUM/LOW finding(s) to the {DIGEST_ARTIFACT_NAME} artefact")
+    return len(rows)
+
+
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 def _exit_with(
@@ -2033,6 +2091,7 @@ def main() -> None:
     floor_note = severity_floor_note(raw_floor)
     board_token = os.environ.get("BOARD_APP_TOKEN", "")
     board_owner = repo.split("/", 1)[0] if repo else ""
+    mode = digest_mode(os.environ.get("MEDIUM_LOW_DIGEST", ""))
 
     missing = [k for k, v in {
         "REVIEW_API_KEY": api_key, "GITHUB_TOKEN": token,
@@ -2043,6 +2102,7 @@ def main() -> None:
         sys.exit(1)
 
     receipt = new_receipt()
+    receipt["digest_to"] = mode
 
     # Emitted here, ahead of every early return below: a caller whose `severity_floor` is
     # dead must learn that on its next merge even if that merge is a branch creation or an
@@ -2255,10 +2315,14 @@ def main() -> None:
             report_board(ok, msg, title[:80])
         time.sleep(1)
 
-    digest_issues, digest_rows = upsert_digest(
-        token, repo, open_issues, suppressed_closed, digest_findings, run_url,
-        board_token=board_token, board_owner=board_owner,
-    )
+    if mode == "issue":
+        digest_issues, digest_rows = upsert_digest(
+            token, repo, open_issues, suppressed_closed, digest_findings, run_url,
+            board_token=board_token, board_owner=board_owner,
+        )
+    else:
+        digest_issues = 0
+        digest_rows = write_digest_artifact(digest_findings, repo, after, run_url, open_issues)
 
     criticals_total = criticals_new + criticals_already_tracked
     print(
