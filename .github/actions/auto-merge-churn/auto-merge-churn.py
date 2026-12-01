@@ -28,7 +28,11 @@ Anything else is a silent no-op — the PR simply waits for Kevin as before.
 ── Hard exclusions (cannot be overridden by any allowlist) ─────────────────
   - .github/workflows/**   <- self-privilege-escalation guard. NOTE: this is why
     "action-pin sync" PRs (pins live inside workflow files) are NOT auto-merged
-    -- they fall through to Kevin by design.
+    -- they fall through to Kevin by design. ONE exception (meta#2014, operator
+    2026-11-30): a PR Dependabot both authored and triggered, touching only
+    workflow files, whose every changed line is an `uses: infra-commons/...@ref`
+    ref move (same path; only ref + version comment differ; no major) — see
+    `pin_bump_reason()`. An unreadable diff fails closed.
   - **/branch-rulesets.json, **/CODEOWNERS, scripts/apply-branch-rulesets.sh
   - clients-config repo entirely (belt-and-braces; callers also simply omit it)
   - dependabot major bumps never match the allowlist or carry the label, so
@@ -137,8 +141,88 @@ def precheck(repo: str, author: str):
     return None
 
 
-def decide(repo: str, author: str, files, labels, extra_globs=()) -> Decision:
-    """Pure eligibility decision. No environment, no network, no side effects."""
+DEPENDABOT = "dependabot[bot]"
+WORKFLOWS = ".github/workflows/"
+NOT_EVALUATED = "not evaluated"
+
+# The same rule daily-health-check applies (infra-commons/meta#2014). Kept as a copy,
+# not a shared module, because each composite is released on its own pin.
+_IC_USES_RE = re.compile(
+    r"^(?P<lead>\s*(?:-\s+)?uses:\s+)(?P<path>infra-commons/[A-Za-z0-9._-]+/[^@\s]+)"
+    r"@(?P<ref>[A-Za-z0-9._/-]+)(?P<tail>\s+#.*)?\s*$")
+_COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)?\s*$")
+FILES_PAGE = 100
+
+
+def _comment_major(tail):
+    m = _COMMENT_VER_RE.search(tail or "")
+    return int(m.group(1)) if m else None
+
+
+def patch_is_uses_only(patch: str):
+    """None if every changed line of one file's patch is an infra-commons `uses:`
+    ref move, else why not. Lines pair per hunk; within a pair only the ref and its
+    comment may differ."""
+    hunks = []
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            hunks.append(([], []))
+        elif not hunks or line.startswith("\\"):
+            continue
+        elif line.startswith("-"):
+            hunks[-1][0].append(line[1:])
+        elif line.startswith("+"):
+            hunks[-1][1].append(line[1:])
+    changed = [h for h in hunks if h[0] or h[1]]
+    if not changed:
+        return "the patch shows no changed lines"
+    for removed, added in changed:
+        if len(removed) != len(added):
+            return "a hunk adds or removes lines rather than replacing a ref"
+        for old, new in zip(removed, added):
+            mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
+            if not (mo and mn):
+                return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
+            if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
+                return f"a uses: line changes more than its ref ({mn['path']})"
+            a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
+            if a is not None and b is not None and b > a:
+                return f"major version bump in a pin comment (v{a} -> v{b})"
+    return None
+
+
+def pin_bump_reason(api_files):
+    """None when the PR's diff (the REST `pulls/{n}/files` list) is workflow-only
+    infra-commons ref moves, else why not. `api_files is None` = unreadable."""
+    if not isinstance(api_files, list) or not api_files:
+        return "the diff could not be read"
+    if len(api_files) >= FILES_PAGE:
+        return "too many changed files to read the diff in one page"
+    for f in api_files:
+        name = f.get("filename") or ""
+        if not name.startswith(WORKFLOWS):
+            return f"{name} is outside {WORKFLOWS}"
+        if f.get("status") != "modified" or not f.get("patch"):
+            return f"{name} is not a plain modification with a readable patch"
+        why = patch_is_uses_only(f["patch"])
+        if why:
+            return f"{name}: {why}"
+    return None
+
+
+def is_pin_bump_candidate(author: str, actor: str, files) -> bool:
+    """Worth reading the diff for: Dependabot opened AND triggered it, workflows only."""
+    files = list(files)
+    return (author == DEPENDABOT and actor == DEPENDABOT and bool(files)
+            and all(f.startswith(WORKFLOWS) for f in files))
+
+
+def decide(repo: str, author: str, files, labels, extra_globs=(), *, actor: str = "",
+           pin_bump_why=NOT_EVALUATED) -> Decision:
+    """Pure eligibility decision. No environment, no network, no side effects.
+
+    `pin_bump_why` is `pin_bump_reason()` of the PR's diff, read by the caller only
+    when `is_pin_bump_candidate()`; None means the diff passed."""
     early = precheck(repo, author)
     if early is not None:
         return early
@@ -148,6 +232,12 @@ def decide(repo: str, author: str, files, labels, extra_globs=()) -> Decision:
         # An empty file list means the API told us nothing, not that the PR is
         # harmless. Approving on no evidence is the one thing this must not do.
         return Decision(False, "no changed files reported")
+
+    if is_pin_bump_candidate(author, actor, files):
+        if pin_bump_why is None:
+            basis = "dependabot infra-commons pin bump"
+            return Decision(True, f"eligible ({basis})", basis=basis, enable_auto_merge=True)
+        return Decision(False, f"dependabot workflow change refused: {pin_bump_why}")
 
     hit = next((f for f in files for rx in HARD_RE if rx.match(f)), None)
     if hit:
@@ -179,6 +269,15 @@ def decide(repo: str, author: str, files, labels, extra_globs=()) -> Decision:
 def gh_json(*args):
     r = subprocess.run(["gh", *args], capture_output=True, text=True, check=True)
     return json.loads(r.stdout)
+
+
+def read_api_files(repo: str, num: str):
+    """The PR's REST file list (with patches), or None if it could not be read."""
+    try:
+        return gh_json("api", f"repos/{repo}/pulls/{num}/files?per_page={FILES_PAGE}")
+    except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+        print(f"  could not read the diff: {exc}", file=sys.stderr)
+        return None
 
 
 # Every approval this action posts starts with this, which is how a later run
@@ -246,8 +345,13 @@ def main() -> None:
     files = [f["path"] for f in data.get("files", [])]
     labels = [lbl["name"] for lbl in data.get("labels", [])]
     head_sha = data.get("headRefOid") or ""
+    actor = os.environ.get("PR_ACTOR", "")
 
-    decision = decide(repo, author, files, labels, extra)
+    pin_why = NOT_EVALUATED
+    if is_pin_bump_candidate(author, actor, files):
+        pin_why = pin_bump_reason(read_api_files(repo, num))
+
+    decision = decide(repo, author, files, labels, extra, actor=actor, pin_bump_why=pin_why)
     if decision.eligible and not head_sha:
         decision = Decision(False, "no head commit reported")
     if not decision.eligible:
