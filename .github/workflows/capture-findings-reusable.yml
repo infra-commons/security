@@ -195,7 +195,7 @@ jobs:
       # SHA-pinned (infra-commons/meta#1779): a capture.py fix ships by bumping this SHA in a
       # PR, and the release refuses this family until it is bumped, so #20/#21's silent
       # stale-inner-pin cannot recur. See README "Reusables' internal composite pins".
-      - uses: infra-commons/security/.github/actions/capture-findings@61934fdbf7ebd61fdc280491526b01cbcd000e61 # main@61934fd (security#202)
+      - uses: infra-commons/security/.github/actions/capture-findings@5ad81fc2e48d496f25139d3df38a19d8f2670fc8 # main@61934fd (security#202)
         with:
           api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           github-token: ${{ github.token }}
