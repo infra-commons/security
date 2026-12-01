@@ -117,6 +117,9 @@ def harness(monkeypatch, tmp_path):
     monkeypatch.delenv("INDIVIDUAL_SEVERITY_FLOOR", raising=False)
     monkeypatch.delenv("BOARD_APP_TOKEN", raising=False)
     monkeypatch.delenv("INGEST_PR_REVIEWS", raising=False)
+    # Routing is mode-independent; the issue mode keeps `upsert_digest` as the recorder.
+    # The artefact default is covered in test_digest_artifact.py.
+    monkeypatch.setenv("MEDIUM_LOW_DIGEST", "issue")
 
     monkeypatch.setattr(capture, "get_diff", lambda b, a: "diff --git a/x b/x\n+x\n")
     monkeypatch.setattr(capture, "load_suppressions", lambda before: [])

@@ -1,8 +1,9 @@
 name: Capture security findings on merge
 description: >-
   Reviews the diff of a single merge to the default branch, files each non-suppressed
-  CRITICAL/HIGH finding as an individual tracked GitHub Issue, and rolls MEDIUM/LOW into
-  one rolling digest issue per repo. The per-merge catch-all for findings the PR gate
+  CRITICAL/HIGH finding as an individual tracked GitHub Issue, and uploads MEDIUM/LOW as a
+  run artefact for the daily monitor review (or, with medium-low-digest "issue", rolls
+  them into one rolling digest issue per repo). The per-merge catch-all for findings the PR gate
   (CRITICAL-only) lets through.
 
 inputs:
@@ -56,6 +57,14 @@ inputs:
       turning it off restores the single-model gap the ingest exists to close.
     required: false
     default: "true"
+  medium-low-digest:
+    description: >-
+      Where MEDIUM/LOW findings go. "artifact" (default since 2026-12-01) uploads them as the
+      `security-digest-medium-low` run artefact, which the fleet security scan rolls into the
+      daily monitor-review issue, so they open no issue here. "issue" keeps the older
+      rolling digest issue per repo. CRITICAL/HIGH filing is the same in both modes.
+    required: false
+    default: "artifact"
 
 runs:
   using: composite
@@ -79,6 +88,7 @@ runs:
       run: pip install --require-hashes --no-deps -r "$GITHUB_ACTION_PATH/requirements.txt"
 
     - name: Capture findings from the merged diff
+      id: capture
       shell: bash
       env:
         REVIEW_API_KEY: ${{ inputs.api-key }}
@@ -90,4 +100,17 @@ runs:
         INDIVIDUAL_SEVERITY_FLOOR: ${{ inputs.severity-floor }}
         BOARD_APP_TOKEN: ${{ inputs.board-app-token }}
         INGEST_PR_REVIEWS: ${{ inputs.ingest-pr-reviews }}
+        MEDIUM_LOW_DIGEST: ${{ inputs.medium-low-digest }}
       run: python "$GITHUB_ACTION_PATH/capture.py"
+
+    # always(): capture exits 1 on a CRITICAL, and that run's MEDIUM/LOW rows still count.
+    # Keyed on the output, which capture.py sets only when it wrote rows, so a clean run
+    # uploads nothing. The name is the key the fleet security scan lists by.
+    - name: Upload MEDIUM/LOW findings for the daily monitor review
+      if: always() && steps.capture.outputs.digest_path != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: security-digest-medium-low
+        path: ${{ steps.capture.outputs.digest_path }}/digest.json
+        retention-days: 7
+        if-no-files-found: error
