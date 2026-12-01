@@ -102,6 +102,15 @@ on:
         type: boolean
         required: false
         default: true
+      medium_low_digest:
+        description: >-
+          Where MEDIUM/LOW findings go. "artifact" (default since 2026-12-01) uploads them as
+          the `security-digest-medium-low` run artefact, which the fleet security scan rolls
+          into the daily monitor-review issue, so no digest issue is opened. "issue" keeps the
+          older rolling digest issue per repo. CRITICAL/HIGH filing is the same in both modes.
+        type: string
+        required: false
+        default: "artifact"
     secrets:
       ANTHROPIC_API_KEY:
         required: true
@@ -195,7 +204,7 @@ jobs:
       # SHA-pinned (infra-commons/meta#1779): a capture.py fix ships by bumping this SHA in a
       # PR, and the release refuses this family until it is bumped, so #20/#21's silent
       # stale-inner-pin cannot recur. See README "Reusables' internal composite pins".
-      - uses: infra-commons/security/.github/actions/capture-findings@61934fdbf7ebd61fdc280491526b01cbcd000e61 # main@61934fd (security#202)
+      - uses: infra-commons/security/.github/actions/capture-findings@bfc5e77433c482b5cad69e7c7fa949b0c6588174 # main@bfc5e77 (security#217)
         with:
           api-key: ${{ secrets.ANTHROPIC_API_KEY }}
           github-token: ${{ github.token }}
@@ -206,3 +215,4 @@ jobs:
           severity-floor: ${{ inputs.severity_floor }}
           board-app-token: ${{ steps.board-token.outputs.token }}
           ingest-pr-reviews: ${{ inputs.ingest_pr_reviews }}
+          medium-low-digest: ${{ inputs.medium_low_digest }}
