@@ -30,6 +30,7 @@ name: Daily health check (reusable)
 #       uses: infra-commons/security/.github/workflows/daily-health-check-reusable.yml@<SHA>
 #       with:
 #         dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+#         # dependabot_only: true   # merge lane alone, no failed-run triage
 #       secrets:
 #         ANTHROPIC_API_KEY:       ${{ secrets.ANTHROPIC_API_KEY }}
 #         # Approver App (same identity the auto-merge-churn lane uses). REQUIRED
@@ -79,6 +80,13 @@ on:
         description: >-
           Diagnose only — no re-runs, no issues filed, no PR approvals.
           Useful for testing or manually inspecting what the agent would do.
+        type: boolean
+        required: false
+        default: false
+      dependabot_only:
+        description: >-
+          Run only the Dependabot triage: no failed-run triage, re-runs, issues
+          or autofix PRs. For repos that want the merge lane alone.
         type: boolean
         required: false
         default: false
@@ -148,3 +156,4 @@ jobs:
           lookback-hours:    ${{ inputs.lookback_hours }}
           merge-dependabot:  ${{ inputs.merge_dependabot }}
           dry-run:           ${{ inputs.dry_run }}
+          dependabot-only:   ${{ inputs.dependabot_only }}
