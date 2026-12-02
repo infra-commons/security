@@ -1,0 +1,37 @@
+name: Daily health check (Dependabot only)
+
+# Dependabot merge lane alone (dependabot_only: true): no failed-run triage, re-runs,
+# issues or autofix PRs. Minor/patch Dependabot PRs that are green are approved and
+# merged by the infra-commons-automerge App; majors, red PRs and third-party action
+# bumps in workflow files stay human. Policy: devops-manifest.yaml policy.required_reviews.
+
+on:
+  schedule:
+    - cron: '0 8 * * *'   # 08:00 UTC daily
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: false
+
+concurrency:
+  group: daily-health-check
+  cancel-in-progress: false
+
+permissions:
+  contents:      write
+  pull-requests: write
+  actions:       write
+  issues:        write
+  checks:        read
+  statuses:      read
+
+jobs:
+  health-check:
+    uses: ./.github/workflows/daily-health-check-reusable.yml
+    with:
+      dependabot_only: true
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+    secrets:
+      approve_app_id:          ${{ secrets.AUTOMERGE_APP_ID }}
+      approve_app_private_key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
