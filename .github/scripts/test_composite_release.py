@@ -281,8 +281,9 @@ def test_this_repo_has_a_reusable_only_family_to_find():
     this stops holding, the widening silently covers nothing."""
     families = check.discover_families(REPO_ROOT)
     assert "dependabot-auto-merge" in families, (
-        "dependabot-auto-merge is a reusable with no action directory; it is the "
-        "case #63 was filed about"
+        "dependabot-auto-merge is found only through its moving tag (its reusable "
+        "SHA-pins its action, which discover_pins cannot see); it is the case #63 "
+        "was filed about"
     )
     assert "dependabot-auto-merge" not in check.discover_pins(REPO_ROOT), (
         "if the old discovery can see it, this test is no longer measuring anything"
@@ -295,11 +296,18 @@ def test_surface_paths_covers_both_halves_where_both_exist():
     assert check.reusable_path("adversarial-review") in paths
 
 
-def test_surface_paths_omits_the_half_that_does_not_exist():
+def test_surface_paths_omits_the_half_that_does_not_exist(tmp_path):
     gate = check.surface_paths("adversarial-review-gate", REPO_ROOT)
     assert gate == [f"{check.ACTIONS_DIR}/adversarial-review-gate"]
-    depbot = check.surface_paths("dependabot-auto-merge", REPO_ROOT)
-    assert depbot == [check.reusable_path("dependabot-auto-merge")]
+    # Synthetic since dependabot-auto-merge gained an action (meta#2014).
+    _write(tmp_path, check.reusable_path("depbot"), "on: workflow_call\n")
+    assert check.surface_paths("depbot", tmp_path) == [check.reusable_path("depbot")]
+
+
+def test_surface_paths_covers_dependabot_auto_merge_both_halves():
+    paths = check.surface_paths("dependabot-auto-merge", REPO_ROOT)
+    assert paths == [f"{check.ACTIONS_DIR}/dependabot-auto-merge",
+                     check.reusable_path("dependabot-auto-merge")]
 
 
 # ── version numbering ─────────────────────────────────────────────────────────
