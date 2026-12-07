@@ -1504,12 +1504,12 @@ def _has_pending_check(rollup) -> bool:
 
 
 # A Dependabot PR may touch `.github/workflows/` only by moving the ref of a
-# first-party reusable/composite: `uses: infra-commons/<repo>/<path>@<ref>` plus its
+# first-party reusable/composite: `uses: infra-commons/<repo>/<path>@<40-hex sha>` plus its
 # trailing version comment (infra-commons/meta#2014, operator decision 2026-11-30).
 # Anything else in a workflow file keeps the self-privilege-escalation skip.
 _IC_USES_RE = re.compile(
     r"^(?P<lead>\s*(?:-\s+)?uses:\s+)(?P<path>infra-commons/[A-Za-z0-9._-]+/[^@\s]+)"
-    r"@(?P<ref>[A-Za-z0-9._/-]+)(?P<tail>\s+#.*)?\s*$")
+    r"@(?P<ref>[0-9a-f]{40})(?P<tail>\s+#.*)?\s*$")
 _COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)?\s*$")
 _FILES_PAGE = 100
 

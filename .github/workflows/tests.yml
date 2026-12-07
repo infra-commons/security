@@ -91,6 +91,25 @@ jobs:
         # not a gate on anything about it.
         run: python -m pytest .github/actions/auto-merge-churn -q
 
+  dependabot-auto-merge:
+    name: dependabot-auto-merge unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        # `pin_bump.py` is stdlib-only: it alone decides whether a Dependabot
+        # workflow-file change merges with no human (infra-commons/meta#2014).
+        run: pip install pytest==8.3.4
+
+      - name: Run tests
+        run: python -m pytest .github/actions/dependabot-auto-merge -q
+
   capture-findings:
     name: capture-findings unit tests
     runs-on: ubuntu-latest

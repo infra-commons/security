@@ -386,6 +386,18 @@ def test_a_dependabot_pr_mixing_workflows_and_other_files_is_not_a_pin_bump():
     ([{"filename": WF, "status": "modified", "patch":
        f"@@ -1 +1 @@\n-  uses: {_SEC}@{'a' * 40} # v1.0.0\n"
        f"+  uses: {_SEC}@{'b' * 40} # v2.0.0\n"}], "major"),
+    # A first-party path moved to a branch or tag is not a SHA pin.
+    ([{"filename": WF, "status": "modified", "patch":
+       f"@@ -1 +1 @@\n-  uses: {_SEC}@{'a' * 40}\n+  uses: {_SEC}@main\n"}], "not an infra-commons"),
+    ([{"filename": WF, "status": "modified", "patch":
+       f"@@ -1 +1 @@\n-  uses: {_SEC}@v1\n+  uses: {_SEC}@{'b' * 40}\n"}], "not an infra-commons"),
+    # Lookalike owners: the owner is exactly `infra-commons`.
+    ([{"filename": WF, "status": "modified", "patch":
+       f"@@ -1 +1 @@\n-  uses: infra-commons-evil/s/a.yml@{'a' * 40}\n"
+       f"+  uses: infra-commons-evil/s/a.yml@{'b' * 40}\n"}], "not an infra-commons"),
+    ([{"filename": WF, "status": "modified", "patch":
+       f"@@ -1 +1 @@\n-  uses: Infra-Commons/s/a.yml@{'a' * 40}\n"
+       f"+  uses: Infra-Commons/s/a.yml@{'b' * 40}\n"}], "not an infra-commons"),
 ])
 def test_pin_bump_reason_fails_closed(api_files, why):
     assert why in churn.pin_bump_reason(api_files)

@@ -1304,6 +1304,9 @@ def test_an_infra_commons_ref_move_is_uses_only():
     (f"@@ -1 +1 @@\n-    uses: {_SEC}@{'a' * 40} # v1.9.0\n"
      f"+    uses: {_SEC}@{'b' * 40} # v2.0.0\n", "major"),
     ("@@ -1 +1 @@\n context only\n", "no changed lines"),
+    (f"@@ -1 +1 @@\n-    uses: {_SEC}@{'a' * 40}\n+    uses: {_SEC}@main\n", "not an infra-commons"),
+    (f"@@ -1 +1 @@\n-    uses: infra-commons-evil/s/a.yml@{'a' * 40}\n"
+     f"+    uses: infra-commons-evil/s/a.yml@{'b' * 40}\n", "not an infra-commons"),
 ])
 def test_anything_else_in_a_workflow_patch_is_refused(patch, why):
     assert why in hc._patch_is_uses_only(patch)

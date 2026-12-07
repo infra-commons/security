@@ -30,8 +30,8 @@ Anything else is a silent no-op — the PR simply waits for Kevin as before.
     "action-pin sync" PRs (pins live inside workflow files) are NOT auto-merged
     -- they fall through to Kevin by design. ONE exception (meta#2014, operator
     2026-11-30): a PR Dependabot both authored and triggered, touching only
-    workflow files, whose every changed line is an `uses: infra-commons/...@ref`
-    ref move (same path; only ref + version comment differ; no major) — see
+    workflow files, whose every changed line is an `uses: infra-commons/...@<sha>`
+    40-hex SHA move (same path; only ref + version comment differ; no major) — see
     `pin_bump_reason()`. An unreadable diff fails closed.
   - **/branch-rulesets.json, **/CODEOWNERS, scripts/apply-branch-rulesets.sh
   - clients-config repo entirely (belt-and-braces; callers also simply omit it)
@@ -145,11 +145,13 @@ DEPENDABOT = "dependabot[bot]"
 WORKFLOWS = ".github/workflows/"
 NOT_EVALUATED = "not evaluated"
 
-# The same rule daily-health-check applies (infra-commons/meta#2014). Kept as a copy,
-# not a shared module, because each composite is released on its own pin.
+# The same rule daily-health-check and dependabot-auto-merge apply (infra-commons/meta#2014).
+# Kept as a copy, not a shared module, because each composite is released on its own
+# pin; dependabot-auto-merge/test_pin_bump.py holds the copies in parity. Owner is the
+# literal `infra-commons/` and both refs must be full commit SHAs (no tag, no branch).
 _IC_USES_RE = re.compile(
     r"^(?P<lead>\s*(?:-\s+)?uses:\s+)(?P<path>infra-commons/[A-Za-z0-9._-]+/[^@\s]+)"
-    r"@(?P<ref>[A-Za-z0-9._/-]+)(?P<tail>\s+#.*)?\s*$")
+    r"@(?P<ref>[0-9a-f]{40})(?P<tail>\s+#.*)?\s*$")
 _COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)?\s*$")
 FILES_PAGE = 100
 

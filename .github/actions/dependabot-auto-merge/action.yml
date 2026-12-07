@@ -1,0 +1,40 @@
+name: Dependabot first-party pin-bump check
+description: >-
+  Read-only. Decides whether a Dependabot PR is nothing but first-party
+  `uses: infra-commons/...@<40-hex sha>` ref moves in workflow files
+  (infra-commons/meta#2014). dependabot-auto-merge-reusable.yml arms
+  auto-merge on `eligible == 'true'`; anything unreadable is `false`.
+
+inputs:
+  github-token:
+    description: Token that can read the PR and its files.
+    required: true
+  repo:
+    description: "owner/repo slug"
+    required: true
+  pr-number:
+    description: Pull request number to evaluate
+    required: true
+
+outputs:
+  eligible:
+    description: "'true' only when every changed line is a first-party SHA move"
+    value: ${{ steps.check.outputs.eligible }}
+  reason:
+    description: Why not, when not eligible
+    value: ${{ steps.check.outputs.reason }}
+  head-sha:
+    description: The head commit read BEFORE the files; arm auto-merge on this SHA only
+    value: ${{ steps.check.outputs.head-sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the diff
+      id: check
+      shell: bash
+      env:
+        GH_TOKEN:  ${{ inputs.github-token }}
+        GH_REPO:   ${{ inputs.repo }}
+        PR_NUMBER: ${{ inputs.pr-number }}
+      run: python3 "$GITHUB_ACTION_PATH/pin_bump.py"
