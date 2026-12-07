@@ -41,7 +41,7 @@ def test_several_first_party_bumps_across_files_are_eligible():
     assert pb.pin_bump_reason(files) is None
 
 
-@pytest.mark.parametrize("files,why", [
+_EVERYTHING_ELSE = [
     # Third-party action bump in a workflow file: stays a human merge.
     (_files(_patch(f"actions/checkout@{A} # v4.1.0", f"actions/checkout@{B} # v4.2.0")),
      "not an infra-commons"),
@@ -73,7 +73,10 @@ def test_several_first_party_bumps_across_files_are_eligible():
     ([{"filename": WF, "status": "added", "patch": "@@ -0,0 +1 @@\n+x\n"}], "plain modification"),
     (_files("x") * 100, "too many"),
     (_files("@@ -1 +1 @@\n context\n"), "no changed lines"),
-])
+]
+
+
+@pytest.mark.parametrize("files,why", _EVERYTHING_ELSE)
 def test_everything_else_is_refused(files, why):
     assert why in pb.pin_bump_reason(files)
 
@@ -159,6 +162,11 @@ _ACCEPTED = {
                           f"+  uses: {_IC}@{B} # main@bbbbbbb (security#2)\n"),
     "no newline at eof": (f"@@ -1 +1 @@\n-  uses: {_IC}@{A}\n\\ No newline at end of file\n"
                           f"+  uses: {_IC}@{B}\n\\ No newline at end of file"),
+    # Unchanged text may carry any character (an em dash sits near a real pin in
+    # adversarial-review-reusable.yml), and a CRLF file ends every line in \r.
+    "non-ascii context": (f"@@ -1,3 +1,3 @@ jobs: —\n   # gate — see #203\n"
+                          f"-  uses: {_IC}@{A}\n+  uses: {_IC}@{B}\n"),
+    "crlf file": f"@@ -1,2 +1,2 @@\n   gate:\r\n-  uses: {_IC}@{A}\r\n+  uses: {_IC}@{B}\r\n",
 }
 
 
@@ -172,23 +180,42 @@ def test_accepted_shapes(name):
 # dependencies, then every copy must give the same answer to every patch above.
 _COPIES = {  # auto-merge-churn joins in the follow-up PR that hardens its copy
            "daily-health-check/health-check.py": "_patch_is_uses_only"}
-_LIFT = {"_IC_USES_RE", "_COMMENT_VER_RE", "_PATCH_CHARS_RE", "_HUNK_RE",
+_LIFT = {"_IC_USES_RE", "_COMMENT_VER_RE", "_LINE_CHARS_RE", "_HUNK_RE",
          "_comment_major", "patch_is_uses_only", "_patch_is_uses_only"}
 
 
-def _lift(rel, fn):
+def _nodes(rel):
     tree = ast.parse((HERE.parent / rel).read_text())
     keep = [n for n in tree.body
             if (isinstance(n, ast.FunctionDef) and n.name in _LIFT)
             or (isinstance(n, ast.Assign) and {getattr(t, "id", "") for t in n.targets} & _LIFT)]
     assert len(keep) == 6, f"{rel}: expected the 4 regexes and 2 functions, found {len(keep)}"
+    return keep
+
+
+def _lift(rel, fn):
     ns = {"re": re}
-    exec(compile(ast.Module(body=keep, type_ignores=[]), rel, "exec"), ns)
+    exec(compile(ast.Module(body=_nodes(rel), type_ignores=[]), rel, "exec"), ns)
     return ns[fn]
 
 
+def _shape(rel):
+    """The lifted nodes with the only allowed differences removed: the function's
+    leading underscore and type annotations."""
+    out = []
+    for n in _nodes(rel):
+        if isinstance(n, ast.FunctionDef):
+            n.name, n.returns = n.name.lstrip("_"), None
+            for a in n.args.args:
+                a.annotation = None
+        out.append(ast.dump(n))
+    return out
+
+
+# Every patch in this file, so a copy that drifts on any one rule disagrees somewhere.
 _CORPUS = ([p for p, _ in _REFUSED.values()] + list(_ACCEPTED.values())
            + [f"@@ -9 +9 @@\n-    uses: {_IC}@{A}\n+    uses: {_IC}@{B}{s}x\n" for s in _SEPARATORS]
+           + [f["patch"] for files, _ in _EVERYTHING_ELSE for f in (files or []) if "patch" in f]
            + [f["patch"] for f in FIRST_PARTY])
 
 
@@ -196,3 +223,9 @@ _CORPUS = ([p for p, _ in _REFUSED.values()] + list(_ACCEPTED.values())
 def test_every_copy_answers_every_patch_the_same(rel):
     theirs = _lift(rel, _COPIES[rel])
     assert [theirs(p) for p in _CORPUS] == [pb.patch_is_uses_only(p) for p in _CORPUS]
+
+
+@pytest.mark.parametrize("rel", sorted(_COPIES))
+def test_every_copy_is_the_same_code(rel):
+    assert _shape(rel) == _shape("dependabot-auto-merge/pin_bump.py"), (
+        f"{rel} drifted from pin_bump.py; change every copy together")

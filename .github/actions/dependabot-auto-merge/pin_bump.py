@@ -21,9 +21,10 @@ _IC_USES_RE = re.compile(
     r"^(?P<lead> *(?:- +)?uses: +)(?P<path>infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
     r"@(?P<ref>[0-9a-f]{40})(?P<tail> +#[ A-Za-z0-9._/()@:#+=,-]*)? *$")
 _COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)? *$")
-# Printable ASCII, tab and "\n" only. Any other line break would let text sit
-# inside what this parser reads as one line (infra-commons/security#223 review).
-_PATCH_CHARS_RE = re.compile(r"[\t\n\x20-\x7e]*")
+# A changed line must be printable ASCII and tab only. The patch is split on "\n"
+# alone, so any other line break stays inside the changed line it sits in, and is
+# refused here (infra-commons/security#223 review). Context may carry any text.
+_LINE_CHARS_RE = re.compile(r"[\t\x20-\x7e]*")
 _HUNK_RE = re.compile(r"@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 
@@ -37,14 +38,16 @@ def patch_is_uses_only(patch: str):
     SHA move, else why not. Splits on "\\n" only. A run of k removed lines must be
     followed directly by k added lines, paired in order, so each pair is one
     position in the file; within a pair only the ref and its comment may differ."""
-    if not _PATCH_CHARS_RE.fullmatch(patch):
-        return "the patch has a control or non-ASCII character"
     pairs, rem, add, hunks = [], [], [], 0
     for line in patch.split("\n") + [" "]:  # the sentinel flushes the last run
         if not hunks and not line.startswith("@@"):
             return "the patch does not start with a hunk header"
         if line.startswith("\\"):
             continue
+        if line.startswith(("+", "-")):
+            line = line[:-1] if line.endswith("\r") else line  # one CRLF ending only
+            if not _LINE_CHARS_RE.fullmatch(line):
+                return "a changed line has a control or non-ASCII character"
         if line.startswith("+"):
             add.append(line[1:])
             continue
