@@ -20,9 +20,7 @@ name: Auto-merge churn (reusable)
 # ── Hard exclusions (cannot be overridden by any allowlist) ────────────────────
 #   • .github/workflows/**   ← self-privilege-escalation guard. NOTE: this is why
 #     "action-pin sync" PRs (pins live inside workflow files) are NOT auto-merged
-#     — they fall through to Kevin by design. ONE exception (meta#2014): a PR
-#     Dependabot authored and triggered whose every changed line is a
-#     `uses: infra-commons/...@<40-hex sha>` move. Third-party bumps stay human.
+#     — they fall through to Kevin by design.
 #   • **/branch-rulesets.json, **/CODEOWNERS, scripts/apply-branch-rulesets.sh
 #   • clients-config repo entirely (belt-and-braces; callers also simply omit it)
 #   • dependabot major bumps never match the allowlist or carry the label, so
@@ -129,7 +127,7 @@ jobs:
       # Wrapped as a composite, SHA-pinned like every own-composite ref inside a reusable
       # (infra-commons/meta#1779; README "Reusables' internal composite pins"). A fix to the
       # eligibility logic ships by bumping this SHA in a PR, then releasing.
-      - uses: infra-commons/security/.github/actions/auto-merge-churn@f3a86f04482d1c5e7f4fc18e334fbfc8d361cdd7 # main@f3a86f0 (security#223)
+      - uses: infra-commons/security/.github/actions/auto-merge-churn@741617aafb4c13bd50cbb8edbdad07bda6a373a1 # auto-merge-churn/v1 (v1.4.0)
         with:
           # App token (can approve) when configured; otherwise GITHUB_TOKEN, which
           # can read/enable-auto-merge but fails soft on the approve.
