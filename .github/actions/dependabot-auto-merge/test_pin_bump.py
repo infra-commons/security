@@ -3,6 +3,7 @@
 This check alone decides whether a Dependabot change to CI workflow files merges
 with no human in cashbucket-com, klsjapan-com and chargingblindly-com, so every
 rejection below is a path that must stay human."""
+import ast
 import importlib.util
 import re
 from pathlib import Path
@@ -114,14 +115,84 @@ def test_main_writes_true_for_a_first_party_bump(monkeypatch, tmp_path):
     assert out.read_text().splitlines()[::2] == ["eligible=true", "head-sha=" + "c" * 40]
 
 
-# The rule is copied into three composites (each ships on its own pin). Read as
-# source so this job needs none of the other families' dependencies.
-_COPIES = ["auto-merge-churn/auto-merge-churn.py", "daily-health-check/health-check.py"]
-_RULE_RE = re.compile(r"_IC_USES_RE = re\.compile\(\n(.*?)\)\n", re.S)
+# ── security#223 review: separators, position, line shape ───────────────────
+
+_GOOD = _patch(f"{_IC}@{A} # v1.2.0", f"{_IC}@{B} # v1.3.0")
+_SEPARATORS = ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " "]
 
 
-@pytest.mark.parametrize("copy", _COPIES)
-def test_every_copy_of_the_rule_is_identical(copy):
-    mine = _RULE_RE.search((HERE / "pin_bump.py").read_text()).group(1)
-    theirs = _RULE_RE.search((HERE.parent / copy).read_text()).group(1)
-    assert theirs == mine, f"{copy} drifted from pin_bump.py's _IC_USES_RE"
+@pytest.mark.parametrize("sep", _SEPARATORS)
+def test_a_line_separator_other_than_newline_is_refused(sep):
+    hidden = f"+    uses: {_IC}@{B}{sep}    steps:{sep}      - run: echo x\n"
+    patch = f"@@ -9 +9 @@\n-    uses: {_IC}@{A}\n{hidden}"
+    assert "control or non-ASCII" in pb.patch_is_uses_only(patch)
+
+
+_REFUSED = {
+    # A pair split by context is a line that moved, not a ref replaced in place.
+    "moved": (f"@@ -1,4 +1,4 @@\n-    uses: {_IC}@{A}\n       with:\n+    uses: {_IC}@{B}\n",
+              "adds or removes"),
+    "reordered": (f"@@ -1,2 +1,2 @@\n-  - uses: {_IC}@{A}\n-  - uses: {_IC}x@{A}\n"
+                  f"+  - uses: {_IC}x@{B}\n+  - uses: {_IC}@{B}\n", "more than its ref"),
+    "no path": (f"@@ -1 +1 @@\n-  uses: infra-commons/legal@{A}\n"
+                f"+  uses: infra-commons/legal@{B}\n", "not an infra-commons"),
+    "shell in comment": (f"@@ -1 +1 @@\n-  uses: {_IC}@{A} # v1\n+  uses: {_IC}@{B} # v1; $(id)\n",
+                         "not an infra-commons"),
+    "tab lead": (f"@@ -1 +1 @@\n-\tuses: {_IC}@{A}\n+\tuses: {_IC}@{B}\n", "not an infra-commons"),
+    "no header": (f"-  uses: {_IC}@{A}\n+  uses: {_IC}@{B}\n", "hunk header"),
+    "bad header": (f"@@ nonsense @@\n-  uses: {_IC}@{A}\n+  uses: {_IC}@{B}\n", "hunk header"),
+    "odd line": (_GOOD + "*garbage\n", "unreadable diff line"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_REFUSED))
+def test_refused_shapes(name):
+    patch, why = _REFUSED[name]
+    assert why in pb.patch_is_uses_only(patch)
+
+
+_ACCEPTED = {
+    "single": _GOOD,
+    "adjacent block": (f"@@ -1,2 +1,2 @@\n-  - uses: {_IC}@{A}\n-  - uses: {_IC}x@{A}\n"
+                       f"+  - uses: {_IC}@{B}\n+  - uses: {_IC}x@{B}\n"),
+    "two hunks": _GOOD + (f"@@ -40 +40 @@\n-  uses: {_IC}@{A} # main@aaaaaaa (security#1)\n"
+                          f"+  uses: {_IC}@{B} # main@bbbbbbb (security#2)\n"),
+    "no newline at eof": (f"@@ -1 +1 @@\n-  uses: {_IC}@{A}\n\\ No newline at end of file\n"
+                          f"+  uses: {_IC}@{B}\n\\ No newline at end of file"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_ACCEPTED))
+def test_accepted_shapes(name):
+    assert pb.patch_is_uses_only(_ACCEPTED[name]) is None
+
+
+# The rule is copied into three composites (each ships on its own pin). The
+# functions are lifted out by AST so this job needs none of the other families'
+# dependencies, then every copy must give the same answer to every patch above.
+_COPIES = {  # auto-merge-churn joins in the follow-up PR that hardens its copy
+           "daily-health-check/health-check.py": "_patch_is_uses_only"}
+_LIFT = {"_IC_USES_RE", "_COMMENT_VER_RE", "_PATCH_CHARS_RE", "_HUNK_RE",
+         "_comment_major", "patch_is_uses_only", "_patch_is_uses_only"}
+
+
+def _lift(rel, fn):
+    tree = ast.parse((HERE.parent / rel).read_text())
+    keep = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in _LIFT)
+            or (isinstance(n, ast.Assign) and {getattr(t, "id", "") for t in n.targets} & _LIFT)]
+    assert len(keep) == 6, f"{rel}: expected the 4 regexes and 2 functions, found {len(keep)}"
+    ns = {"re": re}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), rel, "exec"), ns)
+    return ns[fn]
+
+
+_CORPUS = ([p for p, _ in _REFUSED.values()] + list(_ACCEPTED.values())
+           + [f"@@ -9 +9 @@\n-    uses: {_IC}@{A}\n+    uses: {_IC}@{B}{s}x\n" for s in _SEPARATORS]
+           + [f["patch"] for f in FIRST_PARTY])
+
+
+@pytest.mark.parametrize("rel", sorted(_COPIES))
+def test_every_copy_answers_every_patch_the_same(rel):
+    theirs = _lift(rel, _COPIES[rel])
+    assert [theirs(p) for p in _CORPUS] == [pb.patch_is_uses_only(p) for p in _CORPUS]

@@ -18,9 +18,13 @@ import subprocess
 WORKFLOWS = ".github/workflows/"
 FILES_PAGE = 100
 _IC_USES_RE = re.compile(
-    r"^(?P<lead>\s*(?:-\s+)?uses:\s+)(?P<path>infra-commons/[A-Za-z0-9._-]+/[^@\s]+)"
-    r"@(?P<ref>[0-9a-f]{40})(?P<tail>\s+#.*)?\s*$")
-_COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)?\s*$")
+    r"^(?P<lead> *(?:- +)?uses: +)(?P<path>infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
+    r"@(?P<ref>[0-9a-f]{40})(?P<tail> +#[ A-Za-z0-9._/()@:#+=,-]*)? *$")
+_COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)? *$")
+# Printable ASCII, tab and "\n" only. Any other line break would let text sit
+# inside what this parser reads as one line (infra-commons/security#223 review).
+_PATCH_CHARS_RE = re.compile(r"[\t\n\x20-\x7e]*")
+_HUNK_RE = re.compile(r"@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 
 
 def _comment_major(tail):
@@ -30,33 +34,47 @@ def _comment_major(tail):
 
 def patch_is_uses_only(patch: str):
     """None if every changed line of one file's patch is an infra-commons `uses:`
-    SHA move, else why not. Lines pair per hunk; within a pair only the ref and its
-    comment may differ."""
-    hunks = []
-    for line in patch.splitlines():
-        if line.startswith("@@"):
-            hunks.append(([], []))
-        elif not hunks or line.startswith("\\"):
+    SHA move, else why not. Splits on "\\n" only. A run of k removed lines must be
+    followed directly by k added lines, paired in order, so each pair is one
+    position in the file; within a pair only the ref and its comment may differ."""
+    if not _PATCH_CHARS_RE.fullmatch(patch):
+        return "the patch has a control or non-ASCII character"
+    pairs, rem, add, hunks = [], [], [], 0
+    for line in patch.split("\n") + [" "]:  # the sentinel flushes the last run
+        if not hunks and not line.startswith("@@"):
+            return "the patch does not start with a hunk header"
+        if line.startswith("\\"):
             continue
-        elif line.startswith("-"):
-            hunks[-1][0].append(line[1:])
-        elif line.startswith("+"):
-            hunks[-1][1].append(line[1:])
-    changed = [h for h in hunks if h[0] or h[1]]
-    if not changed:
+        if line.startswith("+"):
+            add.append(line[1:])
+            continue
+        if line.startswith("-") and not add:
+            rem.append(line[1:])
+            continue
+        if rem or add:
+            if len(rem) != len(add):
+                return "a hunk adds or removes lines rather than replacing a ref"
+            pairs += zip(rem, add)
+            rem, add = [], []
+        if line.startswith("-"):
+            rem.append(line[1:])
+        elif line.startswith("@@"):
+            if not _HUNK_RE.match(line):
+                return "an unreadable hunk header"
+            hunks += 1
+        elif line and not line.startswith(" "):
+            return "an unreadable diff line"
+    if not pairs:
         return "the patch shows no changed lines"
-    for removed, added in changed:
-        if len(removed) != len(added):
-            return "a hunk adds or removes lines rather than replacing a ref"
-        for old, new in zip(removed, added):
-            mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
-            if not (mo and mn):
-                return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
-            if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
-                return f"a uses: line changes more than its ref ({mn['path']})"
-            a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
-            if a is not None and b is not None and b > a:
-                return f"major version bump in a pin comment (v{a} -> v{b})"
+    for old, new in pairs:
+        mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
+        if not (mo and mn):
+            return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
+        if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
+            return f"a uses: line changes more than its ref ({mn['path']})"
+        a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
+        if a is not None and b is not None and b > a:
+            return f"major version bump in a pin comment (v{a} -> v{b})"
     return None
 
 
