@@ -167,6 +167,10 @@ _ACCEPTED = {
     "non-ascii context": (f"@@ -1,3 +1,3 @@ jobs: —\n   # gate — see #203\n"
                           f"-  uses: {_IC}@{A}\n+  uses: {_IC}@{B}\n"),
     "crlf file": f"@@ -1,2 +1,2 @@\n   gate:\r\n-  uses: {_IC}@{A}\r\n+  uses: {_IC}@{B}\r\n",
+    # The comment shape klsjapan-com's legal-capture callers carry.
+    "dash in comment": (f"@@ -1 +1 @@\n-  uses: {_IC}@{A} # infra-commons/legal main as of "
+                        f"2026-11-26 — caller-set diff range\n+  uses: {_IC}@{B} # infra-commons"
+                        f"/legal main as of 2026-11-26 — caller-set diff range\n"),
 }
 
 

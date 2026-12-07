@@ -1509,12 +1509,13 @@ def _has_pending_check(rollup) -> bool:
 # Anything else in a workflow file keeps the self-privilege-escalation skip.
 _IC_USES_RE = re.compile(
     r"^(?P<lead> *(?:- +)?uses: +)(?P<path>infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
-    r"@(?P<ref>[0-9a-f]{40})(?P<tail> +#[ A-Za-z0-9._/()@:#+=,-]*)? *$")
+    r"@(?P<ref>[0-9a-f]{40})(?P<tail> +#[ A-Za-z0-9._/()@:#+=,\u2013\u2014-]*)? *$")
 _COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)? *$")
-# A changed line must be printable ASCII and tab only. The patch is split on "\n"
+# A changed line must be printable ASCII, tab, en or em dash (real pin comments
+# carry dashes: klsjapan-com legal-capture callers). The patch is split on "\n"
 # alone, so any other line break stays inside the changed line it sits in, and is
 # refused here (infra-commons/security#223 review). Context may carry any text.
-_LINE_CHARS_RE = re.compile(r"[\t\x20-\x7e]*")
+_LINE_CHARS_RE = re.compile(r"[\t\x20-\x7e\u2013\u2014]*")
 _HUNK_RE = re.compile(r"@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 _FILES_PAGE = 100
 
