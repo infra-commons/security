@@ -106,7 +106,7 @@ jobs:
       - name: Check for a first-party pin bump
         id: pin
         if: ${{ !startsWith(steps.meta.outputs.update-type, 'version-update:semver-') }}
-        uses: infra-commons/security/.github/actions/dependabot-auto-merge@f3a86f04482d1c5e7f4fc18e334fbfc8d361cdd7 # main@f3a86f0 (security#223)
+        uses: infra-commons/security/.github/actions/dependabot-auto-merge@b264039a62298f0984a2de07d2fbb072fdea92e9 # main@b264039 (security#229)
         with:
           github-token: ${{ github.token }}
           repo: ${{ github.repository }}
