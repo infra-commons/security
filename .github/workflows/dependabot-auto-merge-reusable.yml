@@ -15,6 +15,8 @@ name: Dependabot auto-merge (reusable)
 #     repo's checks pass. No App, no secret, no org "Actions can approve" toggle.
 #
 # Majors are NEVER auto-merged (they stay manual), matching the health-check lane.
+# A SHA pin bump (no semver update-type) is auto-merged only when every changed
+# line is a first-party `uses: infra-commons/...@<40-hex sha>` move (meta#2014).
 #
 # Caller pattern (per repo — this is the whole file). Every line of the
 # trigger, permissions and `if:` below is load-bearing; keep them all:
@@ -97,10 +99,38 @@ jobs:
             echo "::warning::Could not enable auto-merge (is 'Allow auto-merge' ON for this repo?). PR left for a human." >&2
           fi
 
+      # Dependabot reports a SHA pin bump with no semver update-type, so the step
+      # above never sees it. ADDS eligibility (meta#2014, operator 2026-12-07) for
+      # one case only: every changed line is a `uses: infra-commons/...@<40-hex sha>`
+      # move in a workflow file. Read-only; anything unreadable is not eligible.
+      - name: Check for a first-party pin bump
+        id: pin
+        if: ${{ !startsWith(steps.meta.outputs.update-type, 'version-update:semver-') }}
+        uses: infra-commons/security/.github/actions/dependabot-auto-merge@f3a86f04482d1c5e7f4fc18e334fbfc8d361cdd7 # main@f3a86f0 (security#223)
+        with:
+          github-token: ${{ github.token }}
+          repo: ${{ github.repository }}
+          pr-number: ${{ github.event.pull_request.number }}
+
+      - name: Enable auto-merge for a first-party pin bump
+        if: ${{ steps.pin.outputs.eligible == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL:   ${{ github.event.pull_request.html_url }}
+          MM:       ${{ inputs.merge_method }}
+          HEAD_SHA: ${{ steps.pin.outputs.head-sha }}
+        run: |
+          echo "Eligible (first-party infra-commons pin bump @ $HEAD_SHA) — enabling auto-merge on $PR_URL"
+          if ! gh pr merge "$PR_URL" --auto --"$MM" --match-head-commit "$HEAD_SHA"; then
+            echo "::warning::Could not enable auto-merge (is 'Allow auto-merge' ON, or did the head move?). PR left for a human." >&2
+          fi
+
       - name: Report skip
         if: >-
           steps.meta.outputs.update-type == 'version-update:semver-major' ||
-          (!inputs.include_minor && steps.meta.outputs.update-type == 'version-update:semver-minor')
+          (!inputs.include_minor && steps.meta.outputs.update-type == 'version-update:semver-minor') ||
+          (steps.pin.outcome == 'success' && steps.pin.outputs.eligible != 'true')
         env:
-          UT: ${{ steps.meta.outputs.update-type }}
-        run: echo "Skipping $UT — stays manual."
+          UT:  ${{ steps.meta.outputs.update-type }}
+          WHY: ${{ steps.pin.outputs.reason }}
+        run: echo "Skipping ${UT:-no update-type}${WHY:+ ($WHY)} — stays manual."
