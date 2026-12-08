@@ -3,8 +3,8 @@
 
 For each open Dependabot PR:
   - Minor/patch bumps and SHA-pin updates → approve + enable auto-merge, unless
-    a check is failing or still running, or the PR touches .github/workflows/
-    with anything but an all-Dependabot infra-commons `uses:` ref move (left for
+    a check is failing or still running, or the PR touches workflow or action
+    files with anything but an all-Dependabot infra-commons `uses:` ref move (left for
     human review either way — see triage_dependabot_prs(), meta#2014)
   - Major version bumps → skip (leave for human review)
 
@@ -1481,9 +1481,9 @@ def _touches_workflow_files(files) -> bool:
     to every other bot lane, as a self-privilege-escalation guard (a workflow
     edit changes what CI itself runs) — see auto-merge-churn.py's
     HARD_EXCLUDE. Dependabot PRs reach the same files (e.g. a
-    `github_actions`-group bump) and were not previously subject to it."""
-    return any((f.get("path") or "").startswith(".github/workflows/")
-               for f in (files or []))
+    `github_actions`-group bump) and were not previously subject to it. Action
+    files (.github/actions/**, action.y(a)ml) are what CI runs too."""
+    return any(_is_ci_file(f.get("path") or "") for f in (files or []))
 
 
 _PENDING_STATES = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
@@ -1518,7 +1518,9 @@ _COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)? *$")
 _LINE_CHARS_RE = re.compile(r"[\t\x20-\x7e\u2013\u2014]*")
 _HUNK_RE = re.compile(r"@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 _FILES_PAGE = 100
-_WORKFLOWS = ".github/workflows/"
+# What CI runs: the shape check covers all of it, not only workflow files.
+_CI_DIRS = (".github/workflows/", ".github/actions/")
+_CI_FILES = ("action.yml", "action.yaml")
 
 
 def _comment_major(tail: str | None) -> int | None:
@@ -1580,9 +1582,13 @@ _WEB_FLOW = "web-flow"
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
+def _is_ci_file(name):
+    return name.startswith(_CI_DIRS) or name.rsplit("/", 1)[-1] in _CI_FILES
+
+
 def _pin_bump_reason(api_files, others_allowed=False):
-    """None when every workflow file in a REST file list is only first-party SHA
-    moves, else why not. A file outside .github/workflows/ refuses unless
+    """None when every workflow or action file in a REST file list is only first-party
+    SHA moves, else why not. Any other file refuses unless
     `others_allowed` (the daily lane judges those by update type). Unreadable or
     possibly truncated lists refuse."""
     if not isinstance(api_files, list) or not api_files:
@@ -1592,17 +1598,17 @@ def _pin_bump_reason(api_files, others_allowed=False):
     seen = 0
     for f in api_files:
         name = f.get("filename") or ""
-        if not name.startswith(_WORKFLOWS):
+        if not _is_ci_file(name):
             if others_allowed:
                 continue
-            return f"{name} is outside {_WORKFLOWS}"
+            return f"{name} is not a workflow or action file"
         if f.get("status") != "modified" or not f.get("patch"):
             return f"{name} is not a plain modification with a readable patch"
         why = _patch_is_uses_only(f["patch"])
         if why:
             return f"{name}: {why}"
         seen += 1
-    return None if seen else "the diff has no workflow file"
+    return None if seen else "the diff has no workflow or action file"
 
 
 def _commits_reason(pr, cmp, repo):
@@ -1767,7 +1773,7 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
             why = (_workflow_uses_only(repo, number, head_sha) if head_sha
                    else "no head commit was reported")
             if why:
-                print(f"  SKIP #{number}: touches .github/workflows/ and {why}; "
+                print(f"  SKIP #{number}: touches workflow or action files and {why}; "
                       f"needs manual review")
                 skipped_workflow_files += 1
                 continue

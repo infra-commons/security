@@ -1368,6 +1368,21 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     assert result["approved"] == 1
 
 
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/actions/x/action.yml",
+                                  "action.yaml"])
+@pytest.mark.parametrize("patch,merged", [
+    (_PIN_PATCH, [7]),
+    (_PIN_PATCH.replace(_SEC, "actions/checkout"), []),
+])
+def test_action_files_get_the_same_check(dependabot_harness, path, patch, merged):
+    """What CI runs includes composite actions: an action-file change is held to
+    the same first-party pin-move rule as a workflow file."""
+    _pin_bump(dependabot_harness, files=[{"filename": path, "status": "modified", "patch": patch}])
+    dependabot_harness["pr_data"][7]["files"] = [{"path": path}]
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["merged"] == merged
+
+
 @pytest.mark.parametrize("kwargs", [
     {"commits": [_commit(author="someone")]},
     {"commits": [_commit(committer="dependabot[bot]")]},

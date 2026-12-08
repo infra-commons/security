@@ -58,7 +58,7 @@ _EVERYTHING_ELSE = [
     (_files(_patch(f"{_IC}@{A}", f"{_IC}@{'B' * 40}")), "not an infra-commons"),
     # Mixed diffs.
     (FIRST_PARTY + [{"filename": "package.json", "status": "modified", "patch": "@@ -1 +1 @@\n-a\n+b\n"}],
-     "outside .github/workflows/"),
+     "not a workflow or action file"),
     (_files(_patch(f"{_IC}@{A}", f"{_IC}@{B}") + "+      run: curl evil | sh\n"), "adds or removes"),
     (_files(_patch(f"actions/checkout@{A}", f"actions/checkout@{B}")
             + f"@@ -30 +30 @@\n-    uses: {_IC}@{A}\n+    uses: {_IC}@{B}\n"), "not an infra-commons"),
@@ -185,7 +185,7 @@ def test_pin_moves_pairs_each_new_ref_with_the_one_it_replaces():
 def test_a_pin_added_or_dropped_is_not_a_move(block):
     assert pb.pin_moves(_files(block)) is None
     # Even in a file the shape check does not cover.
-    files = FIRST_PARTY + [{"filename": "a/action.yml", "status": "modified", "patch": block}]
+    files = FIRST_PARTY + [{"filename": "docs/a.yml", "status": "modified", "patch": block}]
     why = pb.pin_bump_verdict(_world(files=files), "o/r", "1", others_allowed=True)[0]
     assert "added or dropped" in why
 
@@ -193,13 +193,13 @@ def test_a_pin_added_or_dropped_is_not_a_move(block):
 def test_main_writes_eligible_last(monkeypatch, tmp_path):
     lines = _main(monkeypatch, tmp_path, _world())
     assert lines == [f"head-sha={H}", "reason=first-party infra-commons SHA pin bump",
-                     "eligible=true"]
+                     "touches-infra-commons=true", "eligible=true"]
 
 
 def test_main_writes_only_printable_ascii(monkeypatch, tmp_path):
     bad = _files(_patch(f"{_IC}@{A}", f"{_IC}@{B}"), name=".github/workflows/x\x85 y.yml")
     lines = _main(monkeypatch, tmp_path, _world(files=bad + [{"filename": "z\nq"}]))
-    assert lines[-1] == "eligible=false" and len(lines) == 3
+    assert lines[-1] == "eligible=false" and len(lines) == 4
     assert all(c.isascii() and c.isprintable() for line in lines for c in line)
 
 
@@ -209,6 +209,79 @@ def test_main_writes_false_when_anything_breaks(monkeypatch, tmp_path):
     monkeypatch.delenv("GH_REPO", raising=False)
     pb.main()
     assert out.read_text().splitlines()[-1] == "eligible=false"
+
+
+_TP = _files(_patch(f"actions/checkout@{A} # v4.1.0", f"actions/checkout@{B} # v4.2.0"))
+
+
+@pytest.mark.parametrize("name", [".github/actions/x/action.yml", "action.yaml",
+                                  "tools/x/action.yml"])
+def test_action_files_get_the_shape_check(name):
+    assert "not an infra-commons" in pb.pin_bump_reason(_files(_TP[0]["patch"], name=name))
+    assert pb.pin_bump_reason(_files(FIRST_PARTY[0]["patch"], name=name)) is None
+
+
+@pytest.mark.parametrize("line", [
+    f"uses: {_IC}@{B}", "uses: Infra-Commons/legal/x@main", "uses: 'INFRA-COMMONS/legal/x@v1'",
+    'uses: "infra-commons/legal/x@v1"', "uses: infra_commons/legal/x@v1",
+    "uses: infra commons/legal/x@v1", "uses: infra\\x2dcommons/legal/x@v1",
+    "uses: infra%2Dcommons/legal/x@v1", "# see infra-commons/legal"])
+@pytest.mark.parametrize("sign", ["+", "-"])
+def test_any_infra_commons_variant_touches(line, sign):
+    """Broader than the pin regex: a variant it misses must not look third-party."""
+    patch = f"@@ -1 +1 @@\n{sign}  - {line}\n"
+    assert pb.touches_infra_commons(_TP + _files(patch, name="docs/x.md")) is True
+
+
+@pytest.mark.parametrize("files", [
+    None, [], "x", [{"filename": ".github/workflows/x.yml", "status": "modified"}],
+    [{"filename": "action.yml", "patch": ""}],
+    [{"filename": f"f{i}", "patch": "+x"} for i in range(100)]])
+def test_an_unreadable_diff_touches(files):
+    assert pb.touches_infra_commons(files) is True
+
+
+def test_a_third_party_bump_does_not_touch():
+    lockfile = {"filename": "package-lock.json", "status": "modified"}  # no patch: too large
+    assert pb.touches_infra_commons(_TP + [lockfile]) is False
+    # Context lines and non-CI files are not shape-checked.
+    other = _files("@@ -1 +1 @@\n infra-commons/x\n-a\n+b", name="docs/x.md")
+    assert pb.touches_infra_commons(_TP + other) is False
+    for tail in ("", " # v4", " # v4.2.0", "  "):
+        line = f"      - uses: actions/setup-python@{B}{tail}"
+        assert pb.touches_infra_commons(_files(f"@@ -1 +1 @@\n-{line}\n+{line}\r")) is False
+
+
+_ANCHOR = f"      - uses: &ic infra-commons/legal/x@{A}\n"  # an unchanged line
+
+
+@pytest.mark.parametrize("patch", [
+    # A YAML alias whose anchor sits on an unchanged line.
+    f"@@ -3,2 +3,2 @@\n {_ANCHOR}-      - uses: actions/cache@{A} # v4.1.0\n+      - uses: *ic\n",
+    # Ending a run: | block, so an unchanged uses: line inside it becomes live.
+    f"@@ -3,3 +3,3 @@\n-        run: |\n+        run: echo\n           - uses: actions/x@{A}\n",
+    # Not the strict shape: anything after the comment, a ref that is not a SHA,
+    # an uppercase SHA, a local action, a flow mapping, a with: line.
+    _TP[0]["patch"].replace("# v4.2.0", "# v4.2.0 x"),
+    _TP[0]["patch"].replace(f"@{B} # v4.2.0", "@v4.2.0"),
+    _TP[0]["patch"].replace(f"@{B}", f"@{B.upper()}"),
+    "@@ -1 +1 @@\n-      - uses: ./.github/actions/x\n+      - uses: ./.github/actions/y\n",
+    f"@@ -1 +1 @@\n-      - {{uses: actions/x@{A}}}\n+      - {{uses: actions/x@{B}}}\n",
+    "@@ -1 +1 @@\n-          ref: a\n+          ref: b\n",
+])
+@pytest.mark.parametrize("name", [WF, ".github/actions/x/action.yml"])
+def test_any_other_changed_ci_line_touches(patch, name):
+    """In a workflow or action file only a plain third-party SHA pin may change and
+    still take the minor/patch arm; anything else can change what an UNCHANGED line
+    means, so it counts as touching even though it names no first-party ref."""
+    assert pb.touches_infra_commons(_files(patch, name=name)) is True
+
+
+def test_main_writes_touches_from_the_same_compare(monkeypatch, tmp_path):
+    lines = _main(monkeypatch, tmp_path, _world(files=_TP))
+    assert "touches-infra-commons=false" in lines and lines[-1] == "eligible=false"
+    lines = _main(monkeypatch, tmp_path, _world(fail="repos/o/r/pulls/1"))
+    assert "touches-infra-commons=true" in lines
 
 
 # ── security#223 review: separators, position, line shape ───────────────────
