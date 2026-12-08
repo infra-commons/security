@@ -127,7 +127,7 @@ jobs:
       # Wrapped as a composite, SHA-pinned like every own-composite ref inside a reusable
       # (infra-commons/meta#1779; README "Reusables' internal composite pins"). A fix to the
       # eligibility logic ships by bumping this SHA in a PR, then releasing.
-      - uses: infra-commons/security/.github/actions/auto-merge-churn@741617aafb4c13bd50cbb8edbdad07bda6a373a1 # auto-merge-churn/v1 (v1.4.0)
+      - uses: infra-commons/security/.github/actions/auto-merge-churn@ad2a52e490969373c77ea3ae47b954aa8d2ccf20 # main@ad2a52e (security#235)
         with:
           # App token (can approve) when configured; otherwise GITHUB_TOKEN, which
           # can read/enable-auto-merge but fails soft on the approve.
