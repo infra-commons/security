@@ -135,9 +135,9 @@ def commits_reason(pr, cmp, repo):
 
 
 def pin_moves(api_files):
-    """(repo, old sha, new sha) for every first-party pin the diff moves. Only call
-    once pin_bump_reason() passed: every changed line is then a uses: line and runs
-    pair in order, so the k-th removed ref in a file is the k-th added one's old."""
+    """(repo, old sha, new sha) for every first-party pin the diff moves, or None if
+    a file adds or drops one: its removed and added infra-commons uses: counts must
+    match, so every added ref is paired. The k-th removed ref is the k-th added's old."""
     moves = set()
     for f in api_files:
         refs = {"-": [], "+": []}
@@ -145,6 +145,8 @@ def pin_moves(api_files):
             m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line[:1] in refs else None
             if m:
                 refs[line[0]].append((m["path"].split("/")[1], m["ref"]))
+        if len(refs["-"]) != len(refs["+"]):
+            return None
         moves |= {(name, old, new) for (name, old), (_, new) in zip(refs["-"], refs["+"])}
     return moves
 
@@ -165,7 +167,10 @@ def pin_bump_verdict(fetch, repo, num, others_allowed=False):
                or pin_bump_reason(cmp.get("files"), others_allowed))
         if why:
             return why, head
-        for name, old, sha in sorted(pin_moves(cmp["files"])):
+        moves = pin_moves(cmp["files"])
+        if moves is None:
+            return "an infra-commons pin is added or dropped, not moved", head
+        for name, old, sha in sorted(moves):
             default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
             status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
                       .get("status") if default else None)

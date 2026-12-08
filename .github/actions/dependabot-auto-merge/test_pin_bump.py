@@ -180,6 +180,16 @@ def test_pin_moves_pairs_each_new_ref_with_the_one_it_replaces():
     assert pb.pin_moves(_files(block)) == {("legal", A, B), ("legal", "e" * 40, "f" * 40)}
 
 
+@pytest.mark.parametrize("block", [f"@@ -1 +1,2 @@\n x\n+  - uses: {_IC}@{B}\n",
+                                   f"@@ -1,2 +1 @@\n x\n-  - uses: {_IC}@{A}\n"])
+def test_a_pin_added_or_dropped_is_not_a_move(block):
+    assert pb.pin_moves(_files(block)) is None
+    # Even in a file the shape check does not cover.
+    files = FIRST_PARTY + [{"filename": "a/action.yml", "status": "modified", "patch": block}]
+    why = pb.pin_bump_verdict(_world(files=files), "o/r", "1", others_allowed=True)[0]
+    assert "added or dropped" in why
+
+
 def test_main_writes_eligible_last(monkeypatch, tmp_path):
     lines = _main(monkeypatch, tmp_path, _world())
     assert lines == [f"head-sha={H}", "reason=first-party infra-commons SHA pin bump",
