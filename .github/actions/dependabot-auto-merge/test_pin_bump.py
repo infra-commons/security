@@ -95,7 +95,8 @@ def _pr(author="dependabot[bot]", head=H, head_repo="o/r"):
             "head": {"sha": head, "repo": {"full_name": head_repo}}}
 
 
-def _world(files=FIRST_PARTY, pr=None, commits=None, total=None, status="behind", fail=None):
+def _world(files=FIRST_PARTY, pr=None, commits=None, total=None, status="behind", fail=None,
+           forward="ahead"):
     """A fake REST API: the PR, its compare, and the pinned repo's default branch."""
     commits = [_commit()] if commits is None else commits
     api = {"repos/o/r/pulls/1": pr or _pr(),
@@ -103,7 +104,8 @@ def _world(files=FIRST_PARTY, pr=None, commits=None, total=None, status="behind"
                "files": files, "commits": commits,
                "total_commits": len(commits) if total is None else total},
            "repos/infra-commons/legal": {"default_branch": "main"},
-           f"repos/infra-commons/legal/compare/main...{B}": {"status": status}}
+           f"repos/infra-commons/legal/compare/main...{B}": {"status": status},
+           f"repos/infra-commons/legal/compare/{A}...{B}": {"status": forward}}
     seen = []
 
     def fetch(path):
@@ -135,6 +137,11 @@ def test_a_pin_on_the_default_branch_is_reachable(status):
     (dict(status="ahead"), "not on its default branch"),
     (dict(fail=f"repos/infra-commons/legal/compare/main...{B}"), "could not read"),
     (dict(fail="repos/infra-commons/legal"), "could not read"),
+    # The pin must move forward from the ref it replaces.
+    (dict(forward="behind"), "must move forward"),
+    (dict(forward="identical"), "must move forward"),
+    (dict(forward="diverged"), "must move forward"),
+    (dict(fail=f"repos/infra-commons/legal/compare/{A}...{B}"), "could not read"),
     # Who wrote it.
     (dict(pr=_pr(author="someone")), "not opened by Dependabot"),
     (dict(pr=_pr(head_repo="someone/r")), "not in this repository"),
@@ -165,6 +172,12 @@ def _main(monkeypatch, tmp_path, fetch):
     monkeypatch.setattr(pb, "gh_json", fetch)
     pb.main()
     return out.read_text().splitlines()
+
+
+def test_pin_moves_pairs_each_new_ref_with_the_one_it_replaces():
+    block = (f"@@ -1,2 +1,2 @@\n-  - uses: {_IC}@{A}\n-  - uses: {_IC}x@{'e' * 40}\n"
+             f"+  - uses: {_IC}@{B}\n+  - uses: {_IC}x@{'f' * 40}\n")
+    assert pb.pin_moves(_files(block)) == {("legal", A, B), ("legal", "e" * 40, "f" * 40)}
 
 
 def test_main_writes_eligible_last(monkeypatch, tmp_path):

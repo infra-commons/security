@@ -134,22 +134,26 @@ def commits_reason(pr, cmp, repo):
     return None
 
 
-def new_pins(api_files):
-    """(repo, sha) for every first-party pin an added line moves to."""
-    pins = set()
+def pin_moves(api_files):
+    """(repo, old sha, new sha) for every first-party pin the diff moves. Only call
+    once pin_bump_reason() passed: every changed line is then a uses: line and runs
+    pair in order, so the k-th removed ref in a file is the k-th added one's old."""
+    moves = set()
     for f in api_files:
+        refs = {"-": [], "+": []}
         for line in (f.get("patch") or "").split("\n"):
-            m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line.startswith("+") else None
+            m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line[:1] in refs else None
             if m:
-                pins.add((m["path"].split("/")[1], m["ref"]))
-    return pins
+                refs[line[0]].append((m["path"].split("/")[1], m["ref"]))
+        moves |= {(name, old, new) for (name, old), (_, new) in zip(refs["-"], refs["+"])}
+    return moves
 
 
 def pin_bump_verdict(fetch, repo, num, others_allowed=False):
     """(why, head): `why` is None when PR `num` is eligible. `fetch(path)` returns
     parsed REST JSON or raises. Base and head come from ONE pulls read and the diff
     judged is compare(base...head), so it is the diff of exactly the head returned.
-    Each new pin must be reachable from its repo's default branch. Fails closed."""
+    Each new pin must be on its repo's default branch and move forward. Fails closed."""
     try:
         pr = fetch(f"repos/{repo}/pulls/{num}")
         head = (pr.get("head") or {}).get("sha") or ""
@@ -161,12 +165,14 @@ def pin_bump_verdict(fetch, repo, num, others_allowed=False):
                or pin_bump_reason(cmp.get("files"), others_allowed))
         if why:
             return why, head
-        for name, sha in sorted(new_pins(cmp["files"])):
+        for name, old, sha in sorted(pin_moves(cmp["files"])):
             default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
             status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
                       .get("status") if default else None)
             if status not in ("behind", "identical"):
                 return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
+            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
+                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
         return None, head
     except Exception as exc:  # fail closed on anything at all
         return f"could not read the PR: {str(exc)[:120]}", ""
