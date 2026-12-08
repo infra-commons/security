@@ -1626,22 +1626,26 @@ def _commits_reason(pr, cmp, repo):
     return None
 
 
-def _new_pins(api_files):
-    """(repo, sha) for every first-party pin an added line moves to."""
-    pins = set()
+def _pin_moves(api_files):
+    """(repo, old sha, new sha) for every first-party pin the diff moves. Only call
+    once pin_bump_reason() passed: every changed line is then a uses: line and runs
+    pair in order, so the k-th removed ref in a file is the k-th added one's old."""
+    moves = set()
     for f in api_files:
+        refs = {"-": [], "+": []}
         for line in (f.get("patch") or "").split("\n"):
-            m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line.startswith("+") else None
+            m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line[:1] in refs else None
             if m:
-                pins.add((m["path"].split("/")[1], m["ref"]))
-    return pins
+                refs[line[0]].append((m["path"].split("/")[1], m["ref"]))
+        moves |= {(name, old, new) for (name, old), (_, new) in zip(refs["-"], refs["+"])}
+    return moves
 
 
 def _pin_bump_verdict(fetch, repo, num, others_allowed=False):
     """(why, head): `why` is None when PR `num` is eligible. `fetch(path)` returns
     parsed REST JSON or raises. Base and head come from ONE pulls read and the diff
     judged is compare(base...head), so it is the diff of exactly the head returned.
-    Each new pin must be reachable from its repo's default branch. Fails closed."""
+    Each new pin must be on its repo's default branch and move forward. Fails closed."""
     try:
         pr = fetch(f"repos/{repo}/pulls/{num}")
         head = (pr.get("head") or {}).get("sha") or ""
@@ -1653,12 +1657,14 @@ def _pin_bump_verdict(fetch, repo, num, others_allowed=False):
                or _pin_bump_reason(cmp.get("files"), others_allowed))
         if why:
             return why, head
-        for name, sha in sorted(_new_pins(cmp["files"])):
+        for name, old, sha in sorted(_pin_moves(cmp["files"])):
             default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
             status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
                       .get("status") if default else None)
             if status not in ("behind", "identical"):
                 return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
+            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
+                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
         return None, head
     except Exception as exc:  # fail closed on anything at all
         return f"could not read the PR: {str(exc)[:120]}", ""
@@ -1777,22 +1783,28 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
             approved += 1
             continue
 
-        print(f"  Approving #{number}: {title}")
+        if not head_sha:
+            print(f"  SKIP #{number}: no head commit reported — nothing to bind an approval to")
+            skipped_unreadable += 1
+            continue
+
+        print(f"  Approving #{number} @ {head_sha[:12]}: {title}")
         try:
+            # REST, not `gh pr review`, so the approval names the commit it is for.
             _gh(
-                "pr", "review", str(number), "--repo", repo, "--approve",
-                "--body",
-                f"Auto-approved by the daily health-check — "
-                f"minor/patch or SHA-pin update. Run: {health_run_url}",
+                "api", "-X", "POST", f"repos/{repo}/pulls/{number}/reviews",
+                "-f", "event=APPROVE", "-f", f"commit_id={head_sha}",
+                "-f", f"body=Auto-approved by the daily health-check — "
+                      f"minor/patch or SHA-pin update at {head_sha}. Run: {health_run_url}",
                 env=approve_env,
             )
         except subprocess.CalledProcessError as exc:
-            stderr = exc.stderr.strip()
-            if "already" in stderr.lower() or "can't approve" in stderr.lower():
+            stderr = exc.stderr.strip().lower()
+            if any(k in stderr for k in ("already", "can't approve", "can not approve")):
                 print("    → already approved")
                 already_approved += 1
                 continue
-            print(f"    → approval error: {stderr[:80]}", file=sys.stderr)
+            print(f"    → approval error: {exc.stderr.strip()[:80]}", file=sys.stderr)
             errors += 1
             continue
 

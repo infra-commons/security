@@ -1053,7 +1053,7 @@ def dependabot_harness(monkeypatch):
     """Drive triage_dependabot_prs against a canned PR list + per-PR gh calls,
     recording which PRs actually got approved/merged."""
     state = {"prs": [], "pr_data": {}, "approved": [], "merged": [],
-             "review_envs": [], "merge_envs": []}
+             "review_envs": [], "merge_envs": [], "approved_heads": []}
 
     def fake_gh_json(*args):
         if args[:2] == ("pr", "list"):
@@ -1065,8 +1065,9 @@ def dependabot_harness(monkeypatch):
             number = int(args[2])
             data = state["pr_data"].get(number, {"files": [], "statusCheckRollup": []})
             return json.dumps(data)
-        if args[:2] == ("pr", "review"):
-            state["approved"].append(int(args[2]))
+        if args[:3] == ("api", "-X", "POST") and args[3].endswith("/reviews"):
+            state["approved"].append(int(args[3].split("/")[-2]))
+            state["approved_heads"].append(args[args.index("-f", 5) + 1])
             state["review_envs"].append(kwargs.get("env"))
             return ""
         if args[:2] == ("pr", "merge"):
@@ -1153,6 +1154,7 @@ def test_a_clean_minor_bump_is_still_approved_and_auto_merged(dependabot_harness
     dependabot_harness["pr_data"][10] = {
         "files": [{"path": "requirements.txt"}],
         "statusCheckRollup": _rollup("SUCCESS", "SUCCESS"),
+        "headRefOid": "c" * 40,
     }
 
     result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
@@ -1167,7 +1169,21 @@ def _clean_bump(harness):
     harness["pr_data"][10] = {
         "files": [{"path": "requirements.txt"}],
         "statusCheckRollup": _rollup("SUCCESS", "SUCCESS"),
+        "headRefOid": "c" * 40,
     }
+
+
+def test_the_approval_names_the_head_commit(dependabot_harness):
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["approved_heads"] == ["commit_id=" + "c" * 40]
+
+
+def test_no_head_commit_means_no_approval(dependabot_harness):
+    _clean_bump(dependabot_harness)
+    del dependabot_harness["pr_data"][10]["headRefOid"]
+    result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["approved"] == [] and result["skipped_unreadable"] == 1
 
 
 def test_the_merge_runs_as_the_approver_app_not_the_default_token(
@@ -1322,7 +1338,7 @@ def _commit(author="dependabot[bot]", committer="web-flow", verified=True):
             "commit": {"verification": {"verified": verified}}}
 
 
-def _pin_bump(harness, commits=None, files=None, head=_HEAD, status="behind"):
+def _pin_bump(harness, commits=None, files=None, head=_HEAD, status="behind", forward="ahead"):
     """A Dependabot pin bump as the REST API reports it: the PR, compare(base...head)
     with its files and commits, and the pinned repo's default branch."""
     harness["prs"] = [{"number": 7, "title": "bump the infra-commons group with 2 updates",
@@ -1341,7 +1357,8 @@ def _pin_bump(harness, commits=None, files=None, head=_HEAD, status="behind"):
                 {"filename": ".github/workflows/security.yml", "status": "modified",
                  "patch": _PIN_PATCH}]},
         "repos/infra-commons/security": {"default_branch": "main"},
-        f"repos/infra-commons/security/compare/main...{'b' * 40}": {"status": status}}
+        f"repos/infra-commons/security/compare/main...{'b' * 40}": {"status": status},
+        f"repos/infra-commons/security/compare/{'a' * 40}...{'b' * 40}": {"status": forward}}
 
 
 def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_harness):
@@ -1361,11 +1378,16 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     {"head": ""},
     {"head": "e" * 40},
     {"status": "diverged"},
+    {"forward": "behind"},
+    {"forward": "identical"},
+    {"forward": "diverged"},
+    {"forward": None},
 ])
 def test_a_pin_bump_fails_closed(dependabot_harness, kwargs):
     """An unverified or non-Dependabot commit, no commits, a missing patch, a
     possibly-truncated file list, no head, a head that moved between the reads,
-    or a pin off its repo's default branch: each leaves the PR for a human."""
+    a pin off its repo's default branch, or a pin that does not move forward:
+    each leaves the PR for a human."""
     _pin_bump(dependabot_harness, **kwargs)
     result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
     assert dependabot_harness["merged"] == []
