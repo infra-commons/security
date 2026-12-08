@@ -194,11 +194,22 @@ def gh_json(path: str):
     return json.loads(r.stdout)
 
 
+# The one changed line a workflow or action file may carry down the minor/patch
+# arm: a third-party SHA pin, at most a version comment, nothing else. Any other
+# changed line there can change what an UNCHANGED line means (an alias, or the
+# edge of a run: block), so it counts as touching even though it names nothing.
+_THIRD_PARTY_PIN_RE = re.compile(
+    r" *(?:- +)?uses: +[A-Za-z0-9-]+/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*"
+    r"@[0-9a-f]{40}(?: +# v[0-9]+(?:\.[0-9]+)*)? *")
+
+
 def touches_infra_commons(api_files):
-    """False only when no changed line in the diff names infra-commons. Deliberately
-    broader than the pin regex: any case, quoting or punctuation counts, an escape
-    (backslash, %) counts, and an unreadable list or a workflow or action file
-    without a patch counts. Gates the minor/patch arm, which skips the pin check."""
+    """False only when the diff cannot touch a first-party ref. Deliberately broader
+    than the pin regex: a changed line naming infra-commons in any case, quoting or
+    punctuation, or carrying an escape (backslash, %), counts; in a workflow or
+    action file so does any changed line but a plain third-party SHA pin; and so do
+    an unreadable list or a workflow or action file without a patch. Gates the
+    minor/patch arm, which skips the pin check."""
     if not isinstance(api_files, list) or not api_files or len(api_files) >= FILES_PAGE:
         return True
     for f in api_files:
@@ -210,9 +221,14 @@ def touches_infra_commons(api_files):
             # patchless file elsewhere (a large lockfile, routinely) cannot carry a
             # live first-party pin. A patchless workflow or action file is touching.
             continue
+        ci = is_ci_file(f.get("filename") or "")
         for line in patch.split("\n"):
-            text = line[1:].lower() if line[:1] in ("+", "-") else ""
-            if "\\" in text or "%" in text or "infracommons" in re.sub(r"[^a-z0-9]", "", text):
+            if line[:1] not in ("+", "-"):
+                continue
+            text = line[1:].removesuffix("\r")
+            if ("\\" in text or "%" in text
+                    or "infracommons" in re.sub(r"[^a-z0-9]", "", text.lower())
+                    or (ci and not _THIRD_PARTY_PIN_RE.fullmatch(text))):
                 return True
     return False
 

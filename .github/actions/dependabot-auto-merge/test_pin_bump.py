@@ -244,7 +244,37 @@ def test_an_unreadable_diff_touches(files):
 def test_a_third_party_bump_does_not_touch():
     lockfile = {"filename": "package-lock.json", "status": "modified"}  # no patch: too large
     assert pb.touches_infra_commons(_TP + [lockfile]) is False
-    assert pb.touches_infra_commons(_files("@@ -1 +1 @@\n infra-commons/x\n-a\n+b")) is False
+    # Context lines and non-CI files are not shape-checked.
+    other = _files("@@ -1 +1 @@\n infra-commons/x\n-a\n+b", name="docs/x.md")
+    assert pb.touches_infra_commons(_TP + other) is False
+    for tail in ("", " # v4", " # v4.2.0", "  "):
+        line = f"      - uses: actions/setup-python@{B}{tail}"
+        assert pb.touches_infra_commons(_files(f"@@ -1 +1 @@\n-{line}\n+{line}\r")) is False
+
+
+_ANCHOR = f"      - uses: &ic infra-commons/legal/x@{A}\n"  # an unchanged line
+
+
+@pytest.mark.parametrize("patch", [
+    # A YAML alias whose anchor sits on an unchanged line.
+    f"@@ -3,2 +3,2 @@\n {_ANCHOR}-      - uses: actions/cache@{A} # v4.1.0\n+      - uses: *ic\n",
+    # Ending a run: | block, so an unchanged uses: line inside it becomes live.
+    f"@@ -3,3 +3,3 @@\n-        run: |\n+        run: echo\n           - uses: actions/x@{A}\n",
+    # Not the strict shape: anything after the comment, a ref that is not a SHA,
+    # an uppercase SHA, a local action, a flow mapping, a with: line.
+    _TP[0]["patch"].replace("# v4.2.0", "# v4.2.0 x"),
+    _TP[0]["patch"].replace(f"@{B} # v4.2.0", "@v4.2.0"),
+    _TP[0]["patch"].replace(f"@{B}", f"@{B.upper()}"),
+    "@@ -1 +1 @@\n-      - uses: ./.github/actions/x\n+      - uses: ./.github/actions/y\n",
+    f"@@ -1 +1 @@\n-      - {{uses: actions/x@{A}}}\n+      - {{uses: actions/x@{B}}}\n",
+    "@@ -1 +1 @@\n-          ref: a\n+          ref: b\n",
+])
+@pytest.mark.parametrize("name", [WF, ".github/actions/x/action.yml"])
+def test_any_other_changed_ci_line_touches(patch, name):
+    """In a workflow or action file only a plain third-party SHA pin may change and
+    still take the minor/patch arm; anything else can change what an UNCHANGED line
+    means, so it counts as touching even though it names no first-party ref."""
+    assert pb.touches_infra_commons(_files(patch, name=name)) is True
 
 
 def test_main_writes_touches_from_the_same_compare(monkeypatch, tmp_path):
