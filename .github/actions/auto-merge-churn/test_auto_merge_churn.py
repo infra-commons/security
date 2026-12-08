@@ -56,6 +56,8 @@ def test_any_other_author_is_rejected(author):
 @pytest.mark.parametrize("path", [
     ".github/workflows/tier-a.yml",
     ".github/workflows/nested/deep.yml",
+    ".github/actions/x/action.yml", ".github/actions/x/run.py", "action.yml", "action.yaml",
+    "tools/y/action.yml", "tools/y/action.yaml",
     "branch-rulesets.json",
     "infra/branch-rulesets.json",
     "CODEOWNERS",
@@ -403,23 +405,30 @@ def test_pin_bump_reason_fails_closed(api_files, why):
     assert why in churn.pin_bump_reason(api_files)
 
 
-def test_main_approves_a_dependabot_pin_bump(monkeypatch):
+def _pin_main(monkeypatch, verdict, files=(WF,)):
     _set_main_env(monkeypatch, author=DEP)
     monkeypatch.setenv("PR_ACTOR", DEP)
-    monkeypatch.setattr(churn, "gh_json", _view([WF]))
-    monkeypatch.setattr(churn, "read_api_files", lambda repo, num: PIN_FILES)
+    monkeypatch.setattr(churn, "gh_json", _view(list(files), reviews=[_approval(1)]))
+    monkeypatch.setattr(churn, "pin_bump_verdict", lambda fetch, repo, num: verdict)
     calls = _record(monkeypatch)
     churn.main()
-    assert any(_is_approve(c) for c in calls)
-    assert any(c[:3] == ["gh", "pr", "merge"] for c in calls)
+    return calls
 
 
-def test_main_revokes_when_the_diff_cannot_be_read(monkeypatch):
-    _set_main_env(monkeypatch, author=DEP)
-    monkeypatch.setenv("PR_ACTOR", DEP)
-    monkeypatch.setattr(churn, "gh_json", _view([WF], reviews=[_approval(1)]))
-    monkeypatch.setattr(churn, "read_api_files", lambda repo, num: None)
-    calls = _record(monkeypatch)
-    churn.main()
+@pytest.mark.parametrize("files", [(WF,), (".github/actions/x/action.yml",), ("action.yaml",)])
+def test_main_approves_a_dependabot_pin_bump_on_the_judged_head(monkeypatch, files):
+    calls = _pin_main(monkeypatch, (None, HEAD), files)
+    assert f"commit_id={HEAD}" in next(c for c in calls if _is_approve(c))
+    merge = next(c for c in calls if c[:3] == ["gh", "pr", "merge"])
+    assert merge[merge.index("--match-head-commit") + 1] == HEAD
+
+
+@pytest.mark.parametrize("verdict", [
+    ("could not read the PR: denied", ""),
+    ("commit 0123 is not a verified Dependabot commit", HEAD),
+    (None, "e" * 40),  # the verdict judged a different head than the one approved
+])
+def test_main_revokes_unless_the_verdict_passed_on_this_head(monkeypatch, verdict):
+    calls = _pin_main(monkeypatch, verdict)
     assert not any(_is_approve(c) for c in calls)
     assert any("/dismissals" in a for c in calls for a in c)

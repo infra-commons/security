@@ -348,8 +348,8 @@ def test_accepted_shapes(name):
 # The rule is copied into three composites (each ships on its own pin). The
 # functions are lifted out by AST so this job needs none of the other families'
 # dependencies, then every copy must give the same answer to every patch above.
-_COPIES = {  # auto-merge-churn joins in the follow-up PR that hardens its copy
-           "daily-health-check/health-check.py": "_patch_is_uses_only"}
+_COPIES = {"daily-health-check/health-check.py": "_patch_is_uses_only",
+           "auto-merge-churn/auto-merge-churn.py": "patch_is_uses_only"}
 _LIFT = {"_IC_USES_RE", "_COMMENT_VER_RE", "_LINE_CHARS_RE", "_HUNK_RE",
          "_comment_major", "patch_is_uses_only", "_patch_is_uses_only"}
 
