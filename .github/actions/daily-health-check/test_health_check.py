@@ -1368,7 +1368,8 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     assert result["approved"] == 1
 
 
-@pytest.mark.parametrize("path", [".github/actions/x/action.yml", "action.yaml"])
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/actions/x/action.yml",
+                                  "action.yaml"])
 @pytest.mark.parametrize("patch,merged", [
     (_PIN_PATCH, [7]),
     (_PIN_PATCH.replace(_SEC, "actions/checkout"), []),
