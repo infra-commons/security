@@ -82,23 +82,100 @@ def patch_is_uses_only(patch: str):
     return None
 
 
-def pin_bump_reason(api_files):
-    """None when the REST `pulls/{n}/files` list is workflow-only first-party SHA
-    moves, else why not. `api_files is None` means unreadable."""
+DEPENDABOT = "dependabot[bot]"
+# GitHub signs the commits Dependabot makes; their committer is `web-flow`.
+WEB_FLOW = "web-flow"
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def pin_bump_reason(api_files, others_allowed=False):
+    """None when every workflow file in a REST file list is only first-party SHA
+    moves, else why not. A file outside .github/workflows/ refuses unless
+    `others_allowed` (the daily lane judges those by update type). Unreadable or
+    possibly truncated lists refuse."""
     if not isinstance(api_files, list) or not api_files:
         return "the diff could not be read"
     if len(api_files) >= FILES_PAGE:
         return "too many changed files to read the diff in one page"
+    seen = 0
     for f in api_files:
         name = f.get("filename") or ""
         if not name.startswith(WORKFLOWS):
+            if others_allowed:
+                continue
             return f"{name} is outside {WORKFLOWS}"
         if f.get("status") != "modified" or not f.get("patch"):
             return f"{name} is not a plain modification with a readable patch"
         why = patch_is_uses_only(f["patch"])
         if why:
             return f"{name}: {why}"
+        seen += 1
+    return None if seen else "the diff has no workflow file"
+
+
+def commits_reason(pr, cmp, repo):
+    """None when Dependabot opened the PR from this repository and every commit in
+    `cmp` (compare base...head) is Dependabot's, committed by GitHub and verified."""
+    if (pr.get("user") or {}).get("login") != DEPENDABOT:
+        return "the PR was not opened by Dependabot"
+    if ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo:
+        return "the head branch is not in this repository"
+    commits = cmp.get("commits")
+    if not isinstance(commits, list) or not commits or len(commits) != cmp.get("total_commits"):
+        return "the PR's commits could not all be read"
+    if commits[-1].get("sha") != pr["head"]["sha"]:
+        return "the compared commits do not end at the head"
+    for c in commits:
+        verified = ((c.get("commit") or {}).get("verification") or {}).get("verified")
+        if ((c.get("author") or {}).get("login") != DEPENDABOT
+                or (c.get("committer") or {}).get("login") != WEB_FLOW
+                or verified is not True):
+            return f"commit {str(c.get('sha'))[:12]} is not a verified Dependabot commit"
     return None
+
+
+def pin_moves(api_files):
+    """(repo, old sha, new sha) for every first-party pin the diff moves. Only call
+    once pin_bump_reason() passed: every changed line is then a uses: line and runs
+    pair in order, so the k-th removed ref in a file is the k-th added one's old."""
+    moves = set()
+    for f in api_files:
+        refs = {"-": [], "+": []}
+        for line in (f.get("patch") or "").split("\n"):
+            m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line[:1] in refs else None
+            if m:
+                refs[line[0]].append((m["path"].split("/")[1], m["ref"]))
+        moves |= {(name, old, new) for (name, old), (_, new) in zip(refs["-"], refs["+"])}
+    return moves
+
+
+def pin_bump_verdict(fetch, repo, num, others_allowed=False):
+    """(why, head): `why` is None when PR `num` is eligible. `fetch(path)` returns
+    parsed REST JSON or raises. Base and head come from ONE pulls read and the diff
+    judged is compare(base...head), so it is the diff of exactly the head returned.
+    Each new pin must be on its repo's default branch and move forward. Fails closed."""
+    try:
+        pr = fetch(f"repos/{repo}/pulls/{num}")
+        head = (pr.get("head") or {}).get("sha") or ""
+        base = (pr.get("base") or {}).get("sha") or ""
+        if not (SHA_RE.fullmatch(head) and SHA_RE.fullmatch(base)):
+            return "no base or head commit reported", ""
+        cmp = fetch(f"repos/{repo}/compare/{base}...{head}")
+        why = (commits_reason(pr, cmp, repo)
+               or pin_bump_reason(cmp.get("files"), others_allowed))
+        if why:
+            return why, head
+        for name, old, sha in sorted(pin_moves(cmp["files"])):
+            default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
+            status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
+                      .get("status") if default else None)
+            if status not in ("behind", "identical"):
+                return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
+            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
+                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
+        return None, head
+    except Exception as exc:  # fail closed on anything at all
+        return f"could not read the PR: {str(exc)[:120]}", ""
 
 
 def gh_json(path: str):
@@ -107,17 +184,14 @@ def gh_json(path: str):
 
 
 def evaluate(repo: str, num: str):
-    """(eligible, reason, head_sha). The head is read BEFORE the files, so a push
-    between the two reads makes `--match-head-commit head_sha` refuse to arm."""
-    try:
-        head = (gh_json(f"repos/{repo}/pulls/{num}").get("head") or {}).get("sha") or ""
-        files = gh_json(f"repos/{repo}/pulls/{num}/files?per_page={FILES_PAGE}")
-    except Exception as exc:  # fail closed on anything at all
-        return False, f"could not read the PR: {str(exc)[:120]}", ""
-    if not re.fullmatch(r"[0-9a-f]{40}", head):
-        return False, "no head commit reported", ""
-    why = pin_bump_reason(files)
+    """(eligible, reason, head_sha); see pin_bump_verdict()."""
+    why, head = pin_bump_verdict(gh_json, repo, num)
     return why is None, why or "first-party infra-commons SHA pin bump", head
+
+
+def _clean(text: str) -> str:
+    """Printable ASCII only: the reason quotes filenames and diff text."""
+    return re.sub(r"[^\x20-\x7e]", "?", text)[:200]
 
 
 def main() -> None:
@@ -125,12 +199,14 @@ def main() -> None:
         ok, reason, head = evaluate(os.environ["GH_REPO"], os.environ["PR_NUMBER"])
     except Exception as exc:
         ok, reason, head = False, f"check failed: {str(exc)[:120]}", ""
-    reason = reason.replace("\n", " ")
+    ok = ok and bool(SHA_RE.fullmatch(head))
+    head, reason = (head if SHA_RE.fullmatch(head) else ""), _clean(reason)
     print(f"pin-bump check: {'ELIGIBLE' if ok else 'NOT ELIGIBLE'} — {reason}")
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a", encoding="utf-8") as fh:
-            fh.write(f"eligible={'true' if ok else 'false'}\nreason={reason}\nhead-sha={head}\n")
+            # `eligible` last, so nothing written before it can stand in for it.
+            fh.write(f"head-sha={head}\nreason={reason}\neligible={'true' if ok else 'false'}\n")
 
 
 if __name__ == "__main__":

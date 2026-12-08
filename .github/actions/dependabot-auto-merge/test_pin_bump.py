@@ -71,6 +71,7 @@ _EVERYTHING_ELSE = [
     ([], "could not be read"),
     ([{"filename": WF, "status": "modified"}], "readable patch"),
     ([{"filename": WF, "status": "added", "patch": "@@ -0,0 +1 @@\n+x\n"}], "plain modification"),
+    ([{"filename": WF, "status": "renamed", "patch": FIRST_PARTY[0]["patch"]}], "plain modification"),
     (_files("x") * 100, "too many"),
     (_files("@@ -1 +1 @@\n context\n"), "no changed lines"),
 ]
@@ -81,23 +82,115 @@ def test_everything_else_is_refused(files, why):
     assert why in pb.pin_bump_reason(files)
 
 
-def _gh(head, files):
-    def fake(path):
-        if isinstance(files, Exception) and path.endswith(f"per_page={pb.FILES_PAGE}"):
-            raise files
-        return {"head": {"sha": head}} if "/files" not in path else files
-    return fake
+H, BASE = "c" * 40, "d" * 40
 
 
-def test_evaluate_returns_the_head_read_before_the_files(monkeypatch):
-    monkeypatch.setattr(pb, "gh_json", _gh("c" * 40, FIRST_PARTY))
-    assert pb.evaluate("o/r", "1") == (True, "first-party infra-commons SHA pin bump", "c" * 40)
+def _commit(sha=H, author="dependabot[bot]", committer="web-flow", verified=True):
+    return {"sha": sha, "author": {"login": author}, "committer": {"login": committer},
+            "commit": {"verification": {"verified": verified}}}
 
 
-@pytest.mark.parametrize("head,files", [("", FIRST_PARTY), ("c" * 40, RuntimeError("502"))])
-def test_evaluate_fails_closed(monkeypatch, head, files):
-    monkeypatch.setattr(pb, "gh_json", _gh(head, files))
-    assert pb.evaluate("o/r", "1")[0] is False
+def _pr(author="dependabot[bot]", head=H, head_repo="o/r"):
+    return {"user": {"login": author}, "base": {"sha": BASE},
+            "head": {"sha": head, "repo": {"full_name": head_repo}}}
+
+
+def _world(files=FIRST_PARTY, pr=None, commits=None, total=None, status="behind", fail=None,
+           forward="ahead"):
+    """A fake REST API: the PR, its compare, and the pinned repo's default branch."""
+    commits = [_commit()] if commits is None else commits
+    api = {"repos/o/r/pulls/1": pr or _pr(),
+           f"repos/o/r/compare/{BASE}...{H}": {
+               "files": files, "commits": commits,
+               "total_commits": len(commits) if total is None else total},
+           "repos/infra-commons/legal": {"default_branch": "main"},
+           f"repos/infra-commons/legal/compare/main...{B}": {"status": status},
+           f"repos/infra-commons/legal/compare/{A}...{B}": {"status": forward}}
+    seen = []
+
+    def fetch(path):
+        seen.append(path)
+        if path == fail or path not in api:
+            raise RuntimeError(f"404 {path}")
+        return api[path]
+    fetch.seen = seen
+    return fetch
+
+
+def test_a_verified_dependabot_bump_to_a_default_branch_commit_is_eligible():
+    fetch = _world()
+    assert pb.pin_bump_verdict(fetch, "o/r", "1") == (None, H)
+    # The diff judged is the compare of exactly the head returned, never a
+    # separately read file list.
+    assert f"repos/o/r/compare/{BASE}...{H}" in fetch.seen
+    assert not any(p.endswith("/files") or "/files?" in p for p in fetch.seen)
+
+
+@pytest.mark.parametrize("status", ["identical", "behind"])
+def test_a_pin_on_the_default_branch_is_reachable(status):
+    assert pb.pin_bump_verdict(_world(status=status), "o/r", "1")[0] is None
+
+
+@pytest.mark.parametrize("world,why", [
+    # The new SHA is not on infra-commons/legal's default branch.
+    (dict(status="diverged"), "not on its default branch"),
+    (dict(status="ahead"), "not on its default branch"),
+    (dict(fail=f"repos/infra-commons/legal/compare/main...{B}"), "could not read"),
+    (dict(fail="repos/infra-commons/legal"), "could not read"),
+    # The pin must move forward from the ref it replaces.
+    (dict(forward="behind"), "must move forward"),
+    (dict(forward="identical"), "must move forward"),
+    (dict(forward="diverged"), "must move forward"),
+    (dict(fail=f"repos/infra-commons/legal/compare/{A}...{B}"), "could not read"),
+    # Who wrote it.
+    (dict(pr=_pr(author="someone")), "not opened by Dependabot"),
+    (dict(pr=_pr(head_repo="someone/r")), "not in this repository"),
+    (dict(commits=[_commit(author="someone")]), "not a verified Dependabot commit"),
+    (dict(commits=[_commit(committer="dependabot[bot]")]), "not a verified Dependabot commit"),
+    (dict(commits=[_commit(verified=False)]), "not a verified Dependabot commit"),
+    (dict(commits=[_commit(verified=None)]), "not a verified Dependabot commit"),
+    (dict(commits=[_commit(sha="e" * 40), _commit(author="someone")]),
+     "not a verified Dependabot commit"),
+    (dict(commits=[]), "could not all be read"),
+    (dict(total=2), "could not all be read"),
+    (dict(commits=[_commit(sha="e" * 40)]), "do not end at the head"),
+    # The PR itself.
+    (dict(pr=_pr(head="h" * 40)), "no base or head"),
+    (dict(fail="repos/o/r/pulls/1"), "could not read"),
+    (dict(fail=f"repos/o/r/compare/{BASE}...{H}"), "could not read"),
+    (dict(files=None), "could not be read"),
+])
+def test_missing_or_wrong_evidence_is_refused(world, why):
+    assert why in pb.pin_bump_verdict(_world(**world), "o/r", "1")[0]
+
+
+def _main(monkeypatch, tmp_path, fetch):
+    out = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setenv("GH_REPO", "o/r")
+    monkeypatch.setenv("PR_NUMBER", "1")
+    monkeypatch.setattr(pb, "gh_json", fetch)
+    pb.main()
+    return out.read_text().splitlines()
+
+
+def test_pin_moves_pairs_each_new_ref_with_the_one_it_replaces():
+    block = (f"@@ -1,2 +1,2 @@\n-  - uses: {_IC}@{A}\n-  - uses: {_IC}x@{'e' * 40}\n"
+             f"+  - uses: {_IC}@{B}\n+  - uses: {_IC}x@{'f' * 40}\n")
+    assert pb.pin_moves(_files(block)) == {("legal", A, B), ("legal", "e" * 40, "f" * 40)}
+
+
+def test_main_writes_eligible_last(monkeypatch, tmp_path):
+    lines = _main(monkeypatch, tmp_path, _world())
+    assert lines == [f"head-sha={H}", "reason=first-party infra-commons SHA pin bump",
+                     "eligible=true"]
+
+
+def test_main_writes_only_printable_ascii(monkeypatch, tmp_path):
+    bad = _files(_patch(f"{_IC}@{A}", f"{_IC}@{B}"), name=".github/workflows/x\x85 y.yml")
+    lines = _main(monkeypatch, tmp_path, _world(files=bad + [{"filename": "z\nq"}]))
+    assert lines[-1] == "eligible=false" and len(lines) == 3
+    assert all(c.isascii() and c.isprintable() for line in lines for c in line)
 
 
 def test_main_writes_false_when_anything_breaks(monkeypatch, tmp_path):
@@ -105,17 +198,7 @@ def test_main_writes_false_when_anything_breaks(monkeypatch, tmp_path):
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.delenv("GH_REPO", raising=False)
     pb.main()
-    assert "eligible=false" in out.read_text()
-
-
-def test_main_writes_true_for_a_first_party_bump(monkeypatch, tmp_path):
-    out = tmp_path / "out"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-    monkeypatch.setenv("GH_REPO", "o/r")
-    monkeypatch.setenv("PR_NUMBER", "1")
-    monkeypatch.setattr(pb, "gh_json", _gh("c" * 40, FIRST_PARTY))
-    pb.main()
-    assert out.read_text().splitlines()[::2] == ["eligible=true", "head-sha=" + "c" * 40]
+    assert out.read_text().splitlines()[-1] == "eligible=false"
 
 
 # ── security#223 review: separators, position, line shape ───────────────────
