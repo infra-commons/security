@@ -6,16 +6,17 @@ description: >-
 inputs:
   provider:
     description: >-
-      LLM provider — anthropic | openai | openrouter. Each names a complete, repo-side
-      configuration (endpoint, model, comment marker, blocking scope) in
+      LLM provider — anthropic | openai | openrouter | foundry_claude | foundry_openai. Each names
+      a complete, repo-side configuration (endpoint, model, comment marker, blocking scope) in
       `adversarial-review.py`'s PROVIDERS; a caller selects one by name and supplies nothing
-      else. Deliberately not a model or a base URL input: this action runs with a provider API
-      key and pull-requests:write, and a caller-supplied endpoint would be somewhere to send
-      both.
+      else. Deliberately not a model or a base URL input: this action runs with a provider credential
+      and pull-requests:write, and a caller-supplied endpoint would be somewhere to send both.
+      `foundry_claude` and `foundry_openai` authenticate with a short-lived Entra ID Bearer token
+      minted via GitHub OIDC (`azure/login`), never a static API key (infra-commons/meta#2066).
     required: false
     default: anthropic
   api-key:
-    description: "API key for the chosen provider"
+    description: "API key for direct providers, or Entra ID Bearer token (scope https://cognitiveservices.azure.com/.default) for foundry_claude / foundry_openai"
     required: true
   github-token:
     description: "GitHub token with pull-requests:write"

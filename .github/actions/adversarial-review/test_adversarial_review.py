@@ -5,6 +5,7 @@ merge, so a regression here silently changes the security posture of every repo
 that consumes the `adversarial-review/v1` moving tag.
 """
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -495,3 +496,99 @@ def test_anthropic_raises_when_the_response_is_thinking_only(monkeypatch):
     _fake_anthropic(monkeypatch, content_blocks=[_thinking_block()])
     with pytest.raises(RuntimeError, match="empty completion"):
         adv.call_anthropic("k", "m", "diff", "ctx", "sys")
+
+
+# ── Azure AI Foundry keyless providers (infra-commons/meta#2066) ──────────────
+
+def test_foundry_claude_uses_auth_token_and_foundry_base_url(monkeypatch):
+    message = SimpleNamespace(
+        content=[_text_block("ok")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=10, output_tokens=20),
+    )
+
+    class _Messages:
+        def create(self, **kwargs):
+            _Messages.kwargs = kwargs
+            return message
+
+    class _Client:
+        init_kwargs = None
+
+        def __init__(self, **kwargs):
+            _Client.init_kwargs = kwargs
+            self.messages = _Messages()
+
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=_Client))
+    out = adv.run_review("foundry_claude", "entra-jwt", "claude-sonnet-5-5", "diff", "ctx", "sys")
+    assert out == "ok"
+    assert _Client.init_kwargs == {
+        "auth_token": "entra-jwt",
+        "base_url": adv.FOUNDRY_CLAUDE_BASE_URL,
+    }
+    assert "api_key" not in _Client.init_kwargs
+    assert adv.FOUNDRY_CLAUDE_BASE_URL == "https://rolliq-foundry-claude.services.ai.azure.com/anthropic"
+
+
+def test_foundry_claude_refusal_and_truncation_fail_closed(monkeypatch):
+    for stop_reason, match in [("refusal", "declined"), ("max_tokens", "token budget")]:
+        message = SimpleNamespace(
+            content=[_text_block("partial")],
+            stop_reason=stop_reason,
+            usage=SimpleNamespace(input_tokens=10, output_tokens=20),
+        )
+
+        class _Client:
+            def __init__(self, **kwargs):
+                self.messages = SimpleNamespace(create=lambda **kw: message)
+
+        monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=_Client))
+        with pytest.raises(RuntimeError, match=match):
+            adv.call_foundry_claude("entra-jwt", "claude-sonnet-5-5", "diff", "ctx", "sys")
+
+
+def test_foundry_openai_uses_azure_ad_token_and_foundry_endpoint(monkeypatch):
+    choice = SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")
+    response = SimpleNamespace(
+        choices=[choice],
+        usage=SimpleNamespace(prompt_tokens=11, completion_tokens=22),
+    )
+
+    class _Completions:
+        def create(self, **kwargs):
+            _Completions.kwargs = kwargs
+            return response
+
+    class _AzureClient:
+        init_kwargs = None
+
+        def __init__(self, **kwargs):
+            _AzureClient.init_kwargs = kwargs
+            self.chat = SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AzureOpenAI=_AzureClient))
+    out = adv.run_review("foundry_openai", "entra-jwt", "gpt-6.1-terra", "diff", "ctx", "sys")
+    assert out == "ok"
+    assert _AzureClient.init_kwargs == {
+        "azure_endpoint": adv.FOUNDRY_OPENAI_ENDPOINT,
+        "azure_ad_token": "entra-jwt",
+        "api_version": adv.FOUNDRY_OPENAI_API_VERSION,
+    }
+    assert "api_key" not in _AzureClient.init_kwargs
+    assert _Completions.kwargs["max_completion_tokens"] == 16384
+
+
+def test_foundry_openai_length_truncation_fails_closed(monkeypatch):
+    choice = SimpleNamespace(message=SimpleNamespace(content="partial"), finish_reason="length")
+    response = SimpleNamespace(
+        choices=[choice],
+        usage=SimpleNamespace(prompt_tokens=11, completion_tokens=22),
+    )
+
+    class _AzureClient:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: response))
+
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AzureOpenAI=_AzureClient))
+    with pytest.raises(RuntimeError, match="token budget"):
+        adv.call_foundry_openai("entra-jwt", "gpt-6.1-terra", "diff", "ctx", "sys")
