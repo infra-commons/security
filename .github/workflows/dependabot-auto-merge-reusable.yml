@@ -22,8 +22,13 @@ name: Dependabot auto-merge (reusable)
 # Every arm is bound to the head judged (--match-head-commit), and every push to
 # the PR first turns any earlier arm off (the `disarm` job).
 #
-# Caller pattern (per repo — this is the whole file). Every line of the
-# trigger, permissions and `if:` below is load-bearing; keep them all:
+# Safety lives HERE, not in the caller: the arm job runs only when Dependabot is
+# both the actor and the triggering actor (so a human re-run of an older run
+# cannot arm), and every push first goes through `disarm`. The caller's `if:`
+# only scopes the run to Dependabot-opened PRs.
+#
+# Caller pattern (per repo — this is the whole file). Keep the trigger,
+# permissions and `if:` exactly as shown:
 #   name: Dependabot auto-merge
 #   on:
 #     pull_request_target:            # NOT pull_request — needs the base-repo
@@ -74,6 +79,8 @@ jobs:
   disarm:
     name: Disarm auto-merge on a new push
     if: ${{ github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' }}
+    # NO concurrency group: disarming is idempotent and must never be cancelled
+    # halfway by another run, or an earlier arm survives.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -84,24 +91,42 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL:   ${{ github.event.pull_request.html_url }}
+        # Success is the state read back, not the disable command's exit code.
         run: |
-          armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
-          if [ "$armed" = true ]; then
-            gh pr merge "$PR_URL" --disable-auto
-            echo "Disarmed auto-merge on $PR_URL: new push by $GITHUB_ACTOR."
-          else
-            echo "No auto-merge armed on $PR_URL."
+          for attempt in 1 2 3; do
+            if armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null'); then
+              if [ "$armed" = false ]; then
+                echo "Auto-merge is off on $PR_URL (push by $GITHUB_ACTOR)."
+                exit 0
+              fi
+              gh pr merge "$PR_URL" --disable-auto || echo "disable attempt $attempt failed" >&2
+            fi
+            sleep $((attempt * 5))
+          done
+          if [ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')" = false ]; then
+            echo "Auto-merge is off on $PR_URL (push by $GITHUB_ACTOR)."
+            exit 0
           fi
+          echo "::error::Could not turn auto-merge off on $PR_URL after a push by $GITHUB_ACTOR. It may merge a head nobody checked: disable it by hand."
+          exit 1
 
   auto-merge:
     name: Enable auto-merge for eligible Dependabot PRs
     needs: disarm
-    # Only Dependabot-authored PRs are eligible, and only when Dependabot itself
-    # triggered the run, and only once any earlier arm is off (a skipped disarm
-    # means this is not a push). A failed disarm arms nothing.
+    # Only Dependabot-authored PRs are eligible, only when Dependabot triggered the
+    # run (github.actor survives a human re-run of an older run; triggering_actor
+    # does not), and only once any earlier arm is off (a skipped disarm means this
+    # is not a push). A failed or cancelled disarm arms nothing.
     if: >-
       ${{ always() && (needs.disarm.result == 'success' || needs.disarm.result == 'skipped') &&
-      github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' }}
+      github.actor == 'dependabot[bot]' && github.triggering_actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' }}
+    # Only the newest run for a PR may arm; an older one is cancelled. Whatever a
+    # cancelled run armed is bound to the head it judged (--match-head-commit), and
+    # a later push's disarm, which no group can cancel, turns it off.
+    concurrency:
+      group: dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # The workflow-level `permissions: {}` zeroes every job by default, so grant
@@ -164,4 +189,20 @@ jobs:
           echo "Enabling auto-merge on $PR_URL @ $HEAD_SHA"
           if ! gh pr merge "$PR_URL" --auto --"$MM" --match-head-commit "$HEAD_SHA"; then
             echo "::warning::Could not enable auto-merge (is 'Allow auto-merge' ON, or did the head move?). PR left for a human." >&2
+          fi
+
+      # A run that does not arm leaves nothing armed: whatever an earlier run armed
+      # is turned off here too (also when a step above failed). Read back, loudly.
+      - name: Turn auto-merge off when not arming
+        if: ${{ always() && steps.decide.outputs.arm != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL:   ${{ github.event.pull_request.html_url }}
+        run: |
+          state() { gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null'; }
+          armed=$(state) || { echo "::error::Could not read the auto-merge state of $PR_URL." >&2; exit 1; }
+          if [ "$armed" = true ]; then
+            gh pr merge "$PR_URL" --disable-auto || echo "disable failed; reading the state back" >&2
+            [ "$(state)" = false ] || { echo "::error::Could not turn auto-merge off on $PR_URL: disable it by hand." >&2; exit 1; }
+            echo "Auto-merge turned off on $PR_URL: this run does not arm."
           fi
