@@ -1053,7 +1053,7 @@ def dependabot_harness(monkeypatch):
     """Drive triage_dependabot_prs against a canned PR list + per-PR gh calls,
     recording which PRs actually got approved/merged."""
     state = {"prs": [], "pr_data": {}, "approved": [], "merged": [],
-             "review_envs": [], "merge_envs": []}
+             "review_envs": [], "merge_envs": [], "approved_heads": []}
 
     def fake_gh_json(*args):
         if args[:2] == ("pr", "list"):
@@ -1065,8 +1065,9 @@ def dependabot_harness(monkeypatch):
             number = int(args[2])
             data = state["pr_data"].get(number, {"files": [], "statusCheckRollup": []})
             return json.dumps(data)
-        if args[:2] == ("pr", "review"):
-            state["approved"].append(int(args[2]))
+        if args[:3] == ("api", "-X", "POST") and args[3].endswith("/reviews"):
+            state["approved"].append(int(args[3].split("/")[-2]))
+            state["approved_heads"].append(args[args.index("-f", 5) + 1])
             state["review_envs"].append(kwargs.get("env"))
             return ""
         if args[:2] == ("pr", "merge"):
@@ -1080,8 +1081,10 @@ def dependabot_harness(monkeypatch):
             number = int(args[2])
             data = state["pr_data"].get(number, {"files": [], "statusCheckRollup": []})
             return 0, json.dumps(data), ""
-        if args[0] == "api" and "api_files" in state:
-            return 0, json.dumps(state["api_files"]), ""
+        if args[0] == "api" and "api" in state:
+            if args[1] in state["api"]:
+                return 0, json.dumps(state["api"][args[1]]), ""
+            return 1, "", f"HTTP 404 {args[1]}"
         return 0, "", ""
 
     monkeypatch.setattr(hc, "_gh_json", fake_gh_json)
@@ -1151,6 +1154,7 @@ def test_a_clean_minor_bump_is_still_approved_and_auto_merged(dependabot_harness
     dependabot_harness["pr_data"][10] = {
         "files": [{"path": "requirements.txt"}],
         "statusCheckRollup": _rollup("SUCCESS", "SUCCESS"),
+        "headRefOid": "c" * 40,
     }
 
     result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
@@ -1165,7 +1169,21 @@ def _clean_bump(harness):
     harness["pr_data"][10] = {
         "files": [{"path": "requirements.txt"}],
         "statusCheckRollup": _rollup("SUCCESS", "SUCCESS"),
+        "headRefOid": "c" * 40,
     }
+
+
+def test_the_approval_names_the_head_commit(dependabot_harness):
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["approved_heads"] == ["commit_id=" + "c" * 40]
+
+
+def test_no_head_commit_means_no_approval(dependabot_harness):
+    _clean_bump(dependabot_harness)
+    del dependabot_harness["pr_data"][10]["headRefOid"]
+    result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["approved"] == [] and result["skipped_unreadable"] == 1
 
 
 def test_the_merge_runs_as_the_approver_app_not_the_default_token(
@@ -1312,15 +1330,35 @@ def test_anything_else_in_a_workflow_patch_is_refused(patch, why):
     assert why in hc._patch_is_uses_only(patch)
 
 
-def _pin_bump(harness, commits=_DEPENDABOT_COMMITS, api_files=None, head="h" * 40):
+_HEAD, _BASE = "c" * 40, "d" * 40
+
+
+def _commit(author="dependabot[bot]", committer="web-flow", verified=True):
+    return {"sha": _HEAD, "author": {"login": author}, "committer": {"login": committer},
+            "commit": {"verification": {"verified": verified}}}
+
+
+def _pin_bump(harness, commits=None, files=None, head=_HEAD, status="behind", forward="ahead"):
+    """A Dependabot pin bump as the REST API reports it: the PR, compare(base...head)
+    with its files and commits, and the pinned repo's default branch."""
     harness["prs"] = [{"number": 7, "title": "bump the infra-commons group with 2 updates",
                        "url": "u"}]
     harness["pr_data"][7] = {
         "files": [{"path": ".github/workflows/security.yml"}],
-        "statusCheckRollup": _rollup("SUCCESS"), "commits": commits, "headRefOid": head}
-    harness["api_files"] = api_files if api_files is not None else [
-        {"filename": ".github/workflows/security.yml", "status": "modified",
-         "patch": _PIN_PATCH}]
+        "statusCheckRollup": _rollup("SUCCESS"), "commits": _DEPENDABOT_COMMITS,
+        "headRefOid": head}
+    commits = [_commit()] if commits is None else commits
+    harness["api"] = {
+        "repos/o/r/pulls/7": {"user": {"login": "dependabot[bot]"}, "base": {"sha": _BASE},
+                              "head": {"sha": _HEAD, "repo": {"full_name": "o/r"}}},
+        f"repos/o/r/compare/{_BASE}...{_HEAD}": {
+            "commits": commits, "total_commits": len(commits),
+            "files": files if files is not None else [
+                {"filename": ".github/workflows/security.yml", "status": "modified",
+                 "patch": _PIN_PATCH}]},
+        "repos/infra-commons/security": {"default_branch": "main"},
+        f"repos/infra-commons/security/compare/main...{'b' * 40}": {"status": status},
+        f"repos/infra-commons/security/compare/{'a' * 40}...{'b' * 40}": {"status": forward}}
 
 
 def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_harness):
@@ -1330,18 +1368,46 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     assert result["approved"] == 1
 
 
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/actions/x/action.yml",
+                                  "action.yaml"])
+@pytest.mark.parametrize("patch,merged", [
+    (_PIN_PATCH, [7]),
+    (_PIN_PATCH.replace(_SEC, "actions/checkout"), []),
+])
+def test_action_files_get_the_same_check(dependabot_harness, path, patch, merged):
+    """What CI runs includes composite actions: an action-file change is held to
+    the same first-party pin-move rule as a workflow file."""
+    _pin_bump(dependabot_harness, files=[{"filename": path, "status": "modified", "patch": patch}])
+    dependabot_harness["pr_data"][7]["files"] = [{"path": path}]
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["merged"] == merged
+
+
 @pytest.mark.parametrize("kwargs", [
-    {"commits": [{"authors": [{"login": "dependabot[bot]"}]},
-                 {"authors": [{"login": "someone"}]}]},
+    {"commits": [_commit(author="someone")]},
+    {"commits": [_commit(committer="dependabot[bot]")]},
+    {"commits": [_commit(verified=False)]},
     {"commits": []},
-    {"api_files": [{"filename": ".github/workflows/security.yml", "status": "modified"}]},
-    {"api_files": [{"filename": f"f{i}", "status": "modified", "patch": "x"}
-                   for i in range(100)]},
+    {"files": [{"filename": ".github/workflows/security.yml", "status": "modified"}]},
+    {"files": [{"filename": f"f{i}", "status": "modified", "patch": "x"} for i in range(100)]},
     {"head": ""},
+    {"head": "e" * 40},
+    {"status": "diverged"},
+    {"forward": "behind"},
+    {"forward": "identical"},
+    {"forward": "diverged"},
+    {"forward": None},
+    {"files": [{"filename": ".github/workflows/security.yml", "status": "modified",
+                "patch": _PIN_PATCH},
+               {"filename": ".github/actions/x/action.yml", "status": "modified",
+                "patch": "@@ -1 +1,2 @@\n x\n+    uses: infra-commons/security/"
+                         ".github/actions/y@" + "f" * 40}]},
 ])
 def test_a_pin_bump_fails_closed(dependabot_harness, kwargs):
-    """A human commit, no commits, a missing patch, a possibly-truncated file list,
-    or no head SHA: each leaves the PR for a human."""
+    """An unverified or non-Dependabot commit, no commits, a missing patch, a
+    possibly-truncated file list, no head, a head that moved between the reads,
+    a pin off its repo's default branch, a pin that does not move forward, or a
+    first-party pin added with no pin it replaces: each leaves the PR for a human."""
     _pin_bump(dependabot_harness, **kwargs)
     result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
     assert dependabot_harness["merged"] == []
@@ -1381,7 +1447,7 @@ def test_the_merge_is_bound_to_the_head_commit_read(dependabot_harness, monkeypa
     _pin_bump(dependabot_harness)
     hc.triage_dependabot_prs("o/r", "u", dry_run=False)
     merge = next(c for c in calls if c[:2] == ("pr", "merge"))
-    assert merge[-2:] == ("--match-head-commit", "h" * 40)
+    assert merge[-2:] == ("--match-head-commit", _HEAD)
 
 
 def test_dependabot_only_skips_failed_run_triage(monkeypatch, tmp_path):

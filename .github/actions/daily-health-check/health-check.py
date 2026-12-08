@@ -3,8 +3,8 @@
 
 For each open Dependabot PR:
   - Minor/patch bumps and SHA-pin updates → approve + enable auto-merge, unless
-    a check is failing or still running, or the PR touches .github/workflows/
-    with anything but an all-Dependabot infra-commons `uses:` ref move (left for
+    a check is failing or still running, or the PR touches workflow or action
+    files with anything but an all-Dependabot infra-commons `uses:` ref move (left for
     human review either way — see triage_dependabot_prs(), meta#2014)
   - Major version bumps → skip (leave for human review)
 
@@ -1481,9 +1481,9 @@ def _touches_workflow_files(files) -> bool:
     to every other bot lane, as a self-privilege-escalation guard (a workflow
     edit changes what CI itself runs) — see auto-merge-churn.py's
     HARD_EXCLUDE. Dependabot PRs reach the same files (e.g. a
-    `github_actions`-group bump) and were not previously subject to it."""
-    return any((f.get("path") or "").startswith(".github/workflows/")
-               for f in (files or []))
+    `github_actions`-group bump) and were not previously subject to it. Action
+    files (.github/actions/**, action.y(a)ml) are what CI runs too."""
+    return any(_is_ci_file(f.get("path") or "") for f in (files or []))
 
 
 _PENDING_STATES = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
@@ -1508,10 +1508,19 @@ def _has_pending_check(rollup) -> bool:
 # trailing version comment (infra-commons/meta#2014, operator decision 2026-11-30).
 # Anything else in a workflow file keeps the self-privilege-escalation skip.
 _IC_USES_RE = re.compile(
-    r"^(?P<lead>\s*(?:-\s+)?uses:\s+)(?P<path>infra-commons/[A-Za-z0-9._-]+/[^@\s]+)"
-    r"@(?P<ref>[0-9a-f]{40})(?P<tail>\s+#.*)?\s*$")
-_COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)?\s*$")
+    r"^(?P<lead> *(?:- +)?uses: +)(?P<path>infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
+    r"@(?P<ref>[0-9a-f]{40})(?P<tail> +#[ A-Za-z0-9._/()@:#+=,\u2013\u2014-]*)? *$")
+_COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)? *$")
+# A changed line must be printable ASCII, tab, en or em dash (real pin comments
+# carry dashes: klsjapan-com legal-capture callers). The patch is split on "\n"
+# alone, so any other line break stays inside the changed line it sits in, and is
+# refused here (infra-commons/security#223 review). Context may carry any text.
+_LINE_CHARS_RE = re.compile(r"[\t\x20-\x7e\u2013\u2014]*")
+_HUNK_RE = re.compile(r"@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
 _FILES_PAGE = 100
+# What CI runs: the shape check covers all of it, not only workflow files.
+_CI_DIRS = (".github/workflows/", ".github/actions/")
+_CI_FILES = ("action.yml", "action.yaml")
 
 
 def _comment_major(tail: str | None) -> int | None:
@@ -1521,65 +1530,171 @@ def _comment_major(tail: str | None) -> int | None:
 
 def _patch_is_uses_only(patch: str) -> str | None:
     """None if every changed line of one file's patch is an infra-commons `uses:`
-    ref move, else why not. Lines pair per hunk, so the only things allowed to
-    differ within a pair are the ref and its comment."""
-    hunks: list[tuple[list[str], list[str]]] = []
-    for line in patch.splitlines():
-        if line.startswith("@@"):
-            hunks.append(([], []))
-        elif not hunks or line.startswith("\\"):
+    SHA move, else why not. Splits on "\\n" only. A run of k removed lines must be
+    followed directly by k added lines, paired in order, so each pair is one
+    position in the file; within a pair only the ref and its comment may differ."""
+    pairs, rem, add, hunks = [], [], [], 0
+    for line in patch.split("\n") + [" "]:  # the sentinel flushes the last run
+        if not hunks and not line.startswith("@@"):
+            return "the patch does not start with a hunk header"
+        if line.startswith("\\"):
             continue
-        elif line.startswith("-"):
-            hunks[-1][0].append(line[1:])
-        elif line.startswith("+"):
-            hunks[-1][1].append(line[1:])
-    changed = [h for h in hunks if h[0] or h[1]]
-    if not changed:
+        if line.startswith(("+", "-")):
+            line = line[:-1] if line.endswith("\r") else line  # one CRLF ending only
+            if not _LINE_CHARS_RE.fullmatch(line):
+                return "a changed line has a control or non-ASCII character"
+        if line.startswith("+"):
+            add.append(line[1:])
+            continue
+        if line.startswith("-") and not add:
+            rem.append(line[1:])
+            continue
+        if rem or add:
+            if len(rem) != len(add):
+                return "a hunk adds or removes lines rather than replacing a ref"
+            pairs += zip(rem, add)
+            rem, add = [], []
+        if line.startswith("-"):
+            rem.append(line[1:])
+        elif line.startswith("@@"):
+            if not _HUNK_RE.match(line):
+                return "an unreadable hunk header"
+            hunks += 1
+        elif line and not line.startswith(" "):
+            return "an unreadable diff line"
+    if not pairs:
         return "the patch shows no changed lines"
-    for removed, added in changed:
-        if len(removed) != len(added):
-            return "a hunk adds or removes lines rather than replacing a ref"
-        for old, new in zip(removed, added):
-            mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
-            if not (mo and mn):
-                return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
-            if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
-                return f"a uses: line changes more than its ref ({mn['path']})"
-            a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
-            if a is not None and b is not None and b > a:
-                return f"major version bump in a pin comment (v{a} -> v{b})"
+    for old, new in pairs:
+        mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
+        if not (mo and mn):
+            return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
+        if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
+            return f"a uses: line changes more than its ref ({mn['path']})"
+        a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
+        if a is not None and b is not None and b > a:
+            return f"major version bump in a pin comment (v{a} -> v{b})"
     return None
 
 
-def _workflow_uses_only(repo: str, number: int, commits) -> str | None:
-    """None when a workflow-touching Dependabot PR is eligible, else why not.
+_DEPENDABOT = "dependabot[bot]"
+# GitHub signs the commits Dependabot makes; their committer is `web-flow`.
+_WEB_FLOW = "web-flow"
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
-    Fails closed: a commit Dependabot did not author, an unreadable diff, a file
-    list that may be truncated, or a workflow file without a patch all leave the
-    PR for a human."""
-    authors = {(a.get("login") or "")
-               for c in (commits or []) for a in (c.get("authors") or [])}
-    if authors != {"dependabot[bot]"}:
-        return "not every commit on the PR is Dependabot's"
-    rc, raw, err = _gh_capture("api", f"repos/{repo}/pulls/{number}/files?per_page={_FILES_PAGE}")
-    try:
-        files = json.loads(raw) if rc == 0 and raw else None
-    except json.JSONDecodeError:
-        files = None
-    if not isinstance(files, list):
-        return f"the diff could not be read ({(err or 'no output').strip()[:80]})"
-    if len(files) >= _FILES_PAGE:
+
+def _is_ci_file(name):
+    return name.startswith(_CI_DIRS) or name.rsplit("/", 1)[-1] in _CI_FILES
+
+
+def _pin_bump_reason(api_files, others_allowed=False):
+    """None when every workflow or action file in a REST file list is only first-party
+    SHA moves, else why not. Any other file refuses unless
+    `others_allowed` (the daily lane judges those by update type). Unreadable or
+    possibly truncated lists refuse."""
+    if not isinstance(api_files, list) or not api_files:
+        return "the diff could not be read"
+    if len(api_files) >= _FILES_PAGE:
         return "too many changed files to read the diff in one page"
-    for f in files:
+    seen = 0
+    for f in api_files:
         name = f.get("filename") or ""
-        if not name.startswith(".github/workflows/"):
-            continue
+        if not _is_ci_file(name):
+            if others_allowed:
+                continue
+            return f"{name} is not a workflow or action file"
         if f.get("status") != "modified" or not f.get("patch"):
             return f"{name} is not a plain modification with a readable patch"
         why = _patch_is_uses_only(f["patch"])
         if why:
             return f"{name}: {why}"
+        seen += 1
+    return None if seen else "the diff has no workflow or action file"
+
+
+def _commits_reason(pr, cmp, repo):
+    """None when Dependabot opened the PR from this repository and every commit in
+    `cmp` (compare base...head) is Dependabot's, committed by GitHub and verified."""
+    if (pr.get("user") or {}).get("login") != _DEPENDABOT:
+        return "the PR was not opened by Dependabot"
+    if ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo:
+        return "the head branch is not in this repository"
+    commits = cmp.get("commits")
+    if not isinstance(commits, list) or not commits or len(commits) != cmp.get("total_commits"):
+        return "the PR's commits could not all be read"
+    if commits[-1].get("sha") != pr["head"]["sha"]:
+        return "the compared commits do not end at the head"
+    for c in commits:
+        verified = ((c.get("commit") or {}).get("verification") or {}).get("verified")
+        if ((c.get("author") or {}).get("login") != _DEPENDABOT
+                or (c.get("committer") or {}).get("login") != _WEB_FLOW
+                or verified is not True):
+            return f"commit {str(c.get('sha'))[:12]} is not a verified Dependabot commit"
     return None
+
+
+def _pin_moves(api_files):
+    """(repo, old sha, new sha) for every first-party pin the diff moves, or None if
+    a file adds or drops one: its removed and added infra-commons uses: counts must
+    match, so every added ref is paired. The k-th removed ref is the k-th added's old."""
+    moves = set()
+    for f in api_files:
+        refs = {"-": [], "+": []}
+        for line in (f.get("patch") or "").split("\n"):
+            m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line[:1] in refs else None
+            if m:
+                refs[line[0]].append((m["path"].split("/")[1], m["ref"]))
+        if len(refs["-"]) != len(refs["+"]):
+            return None
+        moves |= {(name, old, new) for (name, old), (_, new) in zip(refs["-"], refs["+"])}
+    return moves
+
+
+def _pin_bump_verdict(fetch, repo, num, others_allowed=False):
+    """(why, head): `why` is None when PR `num` is eligible. `fetch(path)` returns
+    parsed REST JSON or raises. Base and head come from ONE pulls read and the diff
+    judged is compare(base...head), so it is the diff of exactly the head returned.
+    Each new pin must be on its repo's default branch and move forward. Fails closed."""
+    try:
+        pr = fetch(f"repos/{repo}/pulls/{num}")
+        head = (pr.get("head") or {}).get("sha") or ""
+        base = (pr.get("base") or {}).get("sha") or ""
+        if not (_SHA_RE.fullmatch(head) and _SHA_RE.fullmatch(base)):
+            return "no base or head commit reported", ""
+        cmp = fetch(f"repos/{repo}/compare/{base}...{head}")
+        why = (_commits_reason(pr, cmp, repo)
+               or _pin_bump_reason(cmp.get("files"), others_allowed))
+        if why:
+            return why, head
+        moves = _pin_moves(cmp["files"])
+        if moves is None:
+            return "an infra-commons pin is added or dropped, not moved", head
+        for name, old, sha in sorted(moves):
+            default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
+            status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
+                      .get("status") if default else None)
+            if status not in ("behind", "identical"):
+                return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
+            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
+                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
+        return None, head
+    except Exception as exc:  # fail closed on anything at all
+        return f"could not read the PR: {str(exc)[:120]}", ""
+
+
+def _fetch_api(path: str):
+    rc, raw, err = _gh_capture("api", path)
+    if rc != 0:
+        raise RuntimeError((err or "gh api failed")[:80])
+    return json.loads(raw)
+
+
+def _workflow_uses_only(repo: str, number: int, head_sha: str) -> str | None:
+    """None when a workflow-touching Dependabot PR is eligible, else why not. The
+    verdict's head must be the head whose checks were read, or nothing is bound."""
+    why, head = _pin_bump_verdict(_fetch_api, repo, number, others_allowed=True)
+    if why:
+        return why
+    return None if head == head_sha else "the head moved while it was being read"
 
 
 def total_skip_warning(dep: dict) -> str:
@@ -1655,10 +1770,10 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
 
         head_sha = data.get("headRefOid") or ""
         if _touches_workflow_files(data.get("files")):
-            why = (_workflow_uses_only(repo, number, data.get("commits")) if head_sha
+            why = (_workflow_uses_only(repo, number, head_sha) if head_sha
                    else "no head commit was reported")
             if why:
-                print(f"  SKIP #{number}: touches .github/workflows/ and {why}; "
+                print(f"  SKIP #{number}: touches workflow or action files and {why}; "
                       f"needs manual review")
                 skipped_workflow_files += 1
                 continue
@@ -1679,22 +1794,28 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
             approved += 1
             continue
 
-        print(f"  Approving #{number}: {title}")
+        if not head_sha:
+            print(f"  SKIP #{number}: no head commit reported — nothing to bind an approval to")
+            skipped_unreadable += 1
+            continue
+
+        print(f"  Approving #{number} @ {head_sha[:12]}: {title}")
         try:
+            # REST, not `gh pr review`, so the approval names the commit it is for.
             _gh(
-                "pr", "review", str(number), "--repo", repo, "--approve",
-                "--body",
-                f"Auto-approved by the daily health-check — "
-                f"minor/patch or SHA-pin update. Run: {health_run_url}",
+                "api", "-X", "POST", f"repos/{repo}/pulls/{number}/reviews",
+                "-f", "event=APPROVE", "-f", f"commit_id={head_sha}",
+                "-f", f"body=Auto-approved by the daily health-check — "
+                      f"minor/patch or SHA-pin update at {head_sha}. Run: {health_run_url}",
                 env=approve_env,
             )
         except subprocess.CalledProcessError as exc:
-            stderr = exc.stderr.strip()
-            if "already" in stderr.lower() or "can't approve" in stderr.lower():
+            stderr = exc.stderr.strip().lower()
+            if any(k in stderr for k in ("already", "can't approve", "can not approve")):
                 print("    → already approved")
                 already_approved += 1
                 continue
-            print(f"    → approval error: {stderr[:80]}", file=sys.stderr)
+            print(f"    → approval error: {exc.stderr.strip()[:80]}", file=sys.stderr)
             errors += 1
             continue
 
