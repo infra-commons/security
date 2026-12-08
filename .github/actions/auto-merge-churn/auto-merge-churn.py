@@ -33,6 +33,7 @@ Anything else is a silent no-op — the PR simply waits for Kevin as before.
     workflow or action files, every changed line an `uses: infra-commons/...@<sha>`
     40-hex SHA move forward along that repo's default branch, in verified Dependabot
     commits — see `pin_bump_verdict()`. Anything unreadable fails closed.
+  - .github/actions/**, action.yml, action.yaml   <- the same guard: also what CI runs
   - **/branch-rulesets.json, **/CODEOWNERS, scripts/apply-branch-rulesets.sh
   - clients-config repo entirely (belt-and-braces; callers also simply omit it)
   - dependabot major bumps never match the allowlist or carry the label, so
@@ -70,6 +71,7 @@ ALLOWED_AUTHORS = {"rolliqdotcom", "infra-commons-bot", "dependabot[bot]"}
 # even if an allowlist glob would otherwise match.
 HARD_EXCLUDE = [
     ".github/workflows/**",
+    ".github/actions/**", "action.yml", "action.yaml", "**/action.yml", "**/action.yaml",
     "**/branch-rulesets.json", "branch-rulesets.json",
     "**/CODEOWNERS", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS",
     "scripts/apply-branch-rulesets.sh",
@@ -143,9 +145,10 @@ def precheck(repo: str, author: str):
 
 NOT_EVALUATED = "not evaluated"
 
-# The same rule daily-health-check and dependabot-auto-merge apply (infra-commons/meta#2014),
-# copied verbatim because each composite ships on its own pin;
-# dependabot-auto-merge/test_pin_bump.py holds the copies in parity.
+# The same rule daily-health-check and dependabot-auto-merge apply (infra-commons/meta#2014).
+# Kept as a copy, not a shared module, because each composite is released on its own
+# pin; dependabot-auto-merge/test_pin_bump.py holds the copies in parity. Owner is the
+# literal `infra-commons/` and both refs must be full commit SHAs (no tag, no branch).
 # What CI runs: the shape check covers all of it, not only workflow files.
 CI_DIRS = (".github/workflows/", ".github/actions/")
 CI_FILES = ("action.yml", "action.yaml")

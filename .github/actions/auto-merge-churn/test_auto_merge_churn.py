@@ -56,6 +56,8 @@ def test_any_other_author_is_rejected(author):
 @pytest.mark.parametrize("path", [
     ".github/workflows/tier-a.yml",
     ".github/workflows/nested/deep.yml",
+    ".github/actions/x/action.yml", ".github/actions/x/run.py", "action.yml", "action.yaml",
+    "tools/y/action.yml", "tools/y/action.yaml",
     "branch-rulesets.json",
     "infra/branch-rulesets.json",
     "CODEOWNERS",
