@@ -1382,12 +1382,17 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     {"forward": "identical"},
     {"forward": "diverged"},
     {"forward": None},
+    {"files": [{"filename": ".github/workflows/security.yml", "status": "modified",
+                "patch": _PIN_PATCH},
+               {"filename": ".github/actions/x/action.yml", "status": "modified",
+                "patch": "@@ -1 +1,2 @@\n x\n+    uses: infra-commons/security/"
+                         ".github/actions/y@" + "f" * 40}]},
 ])
 def test_a_pin_bump_fails_closed(dependabot_harness, kwargs):
     """An unverified or non-Dependabot commit, no commits, a missing patch, a
     possibly-truncated file list, no head, a head that moved between the reads,
-    a pin off its repo's default branch, or a pin that does not move forward:
-    each leaves the PR for a human."""
+    a pin off its repo's default branch, a pin that does not move forward, or a
+    first-party pin added with no pin it replaces: each leaves the PR for a human."""
     _pin_bump(dependabot_harness, **kwargs)
     result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
     assert dependabot_harness["merged"] == []
