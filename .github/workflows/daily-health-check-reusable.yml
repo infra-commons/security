@@ -141,7 +141,7 @@ jobs:
           app-id:      ${{ secrets.approve_app_id }}
           private-key: ${{ secrets.approve_app_private_key }}
 
-      - uses: infra-commons/security/.github/actions/daily-health-check@b264039a62298f0984a2de07d2fbb072fdea92e9 # main@b264039 (security#229)
+      - uses: infra-commons/security/.github/actions/daily-health-check@f66e55f6afa742b907a8550290b9b8fae28fcd91 # main@f66e55f (security#230)
         with:
           github-token:      ${{ github.token }}
           # Used to approve Dependabot PRs (github.token cannot) AND to enable
