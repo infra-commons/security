@@ -15,8 +15,12 @@ name: Dependabot auto-merge (reusable)
 #     repo's checks pass. No App, no secret, no org "Actions can approve" toggle.
 #
 # Majors are NEVER auto-merged (they stay manual), matching the health-check lane.
-# A SHA pin bump (no semver update-type) is auto-merged only when every changed
-# line is a first-party `uses: infra-commons/...@<40-hex sha>` move (meta#2014).
+# One verdict (meta#2014): a PR may arm when the pin check finds it eligible (every
+# changed line is a first-party `uses: infra-commons/...@<40-hex sha>` move), OR it
+# is an allowed minor/patch bump whose diff touches no infra-commons ref at all.
+# Dependabot labels a commented SHA pin semver, so the label alone never decides.
+# Every arm is bound to the head judged (--match-head-commit), and every push to
+# the PR first turns any earlier arm off (the `disarm` job).
 #
 # Caller pattern (per repo — this is the whole file). Every line of the
 # trigger, permissions and `if:` below is load-bearing; keep them all:
@@ -28,9 +32,10 @@ name: Dependabot auto-merge (reusable)
 #   permissions: {}                   # nothing at workflow level
 #   jobs:
 #     auto-merge:
-#       # Dependabot opened the PR AND triggered this run, so a human push to a
-#       # Dependabot branch (actor = that human) never arms auto-merge.
-#       if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+#       # Any push to a Dependabot PR must reach the reusable, whoever pushed:
+#       # its `disarm` job turns auto-merge off, and only a Dependabot push of an
+#       # eligible head re-arms it. Do NOT add a github.actor test here.
+#       if: github.event.pull_request.user.login == 'dependabot[bot]'
 #       permissions:
 #         contents: write
 #         pull-requests: write
@@ -62,12 +67,41 @@ on:
         default: true
 
 jobs:
+  # A new head was not judged by whatever armed auto-merge earlier, so every push
+  # to a Dependabot PR turns it off, whoever pushed. `auto-merge` below re-arms
+  # only a Dependabot push whose new head is eligible. A caller still on the old
+  # template (actor test in its `if:`) never sends a human push here.
+  disarm:
+    name: Disarm auto-merge on a new push
+    if: ${{ github.event.action == 'synchronize' && github.event.pull_request.user.login == 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Turn off any earlier arm
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL:   ${{ github.event.pull_request.html_url }}
+        run: |
+          armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [ "$armed" = true ]; then
+            gh pr merge "$PR_URL" --disable-auto
+            echo "Disarmed auto-merge on $PR_URL: new push by $GITHUB_ACTOR."
+          else
+            echo "No auto-merge armed on $PR_URL."
+          fi
+
   auto-merge:
-    name: Enable auto-merge for minor/patch Dependabot PRs
+    name: Enable auto-merge for eligible Dependabot PRs
+    needs: disarm
     # Only Dependabot-authored PRs are eligible, and only when Dependabot itself
-    # triggered the run. The caller carries the same guard; it is repeated here
-    # so a caller missing it still fails closed.
-    if: ${{ github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' }}
+    # triggered the run, and only once any earlier arm is off (a skipped disarm
+    # means this is not a push). A failed disarm arms nothing.
+    if: >-
+      ${{ always() && (needs.disarm.result == 'success' || needs.disarm.result == 'skipped') &&
+      github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # The workflow-level `permissions: {}` zeroes every job by default, so grant
@@ -84,53 +118,50 @@ jobs:
         id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
 
-      - name: Enable auto-merge for eligible update types
-        if: >-
-          steps.meta.outputs.update-type == 'version-update:semver-patch' ||
-          (inputs.include_minor && steps.meta.outputs.update-type == 'version-update:semver-minor')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_URL:   ${{ github.event.pull_request.html_url }}
-          MM:       ${{ inputs.merge_method }}
-          UT:       ${{ steps.meta.outputs.update-type }}
-        run: |
-          echo "Eligible ($UT) — enabling auto-merge on $PR_URL"
-          if ! gh pr merge "$PR_URL" --auto --"$MM"; then
-            echo "::warning::Could not enable auto-merge (is 'Allow auto-merge' ON for this repo?). PR left for a human." >&2
-          fi
-
-      # Dependabot reports a SHA pin bump with no semver update-type, so the step
-      # above never sees it. ADDS eligibility (meta#2014, operator 2026-12-07) for
-      # one case only: every changed line is a `uses: infra-commons/...@<40-hex sha>`
-      # move in a workflow file. Read-only; anything unreadable is not eligible.
-      - name: Check for a first-party pin bump
+      # Read-only, on every PR: is it an eligible first-party pin bump, and does
+      # the diff touch infra-commons in any form? Anything unreadable: not
+      # eligible, and touching.
+      - name: Check the diff
         id: pin
-        if: ${{ !startsWith(steps.meta.outputs.update-type, 'version-update:semver-') }}
         uses: infra-commons/security/.github/actions/dependabot-auto-merge@f66e55f6afa742b907a8550290b9b8fae28fcd91 # main@f66e55f (security#230)
         with:
           github-token: ${{ github.token }}
           repo: ${{ github.repository }}
           pr-number: ${{ github.event.pull_request.number }}
 
-      - name: Enable auto-merge for a first-party pin bump
-        if: ${{ steps.pin.outputs.eligible == 'true' }}
+      - name: Decide
+        id: decide
+        env:
+          UT:       ${{ steps.meta.outputs.update-type }}
+          MINOR:    ${{ inputs.include_minor }}
+          ELIGIBLE: ${{ steps.pin.outputs.eligible }}
+          TOUCHES:  ${{ steps.pin.outputs.touches-infra-commons }}
+          HEAD_SHA: ${{ steps.pin.outputs.head-sha }}
+          WHY:      ${{ steps.pin.outputs.reason }}
+        run: |
+          arm=false
+          if [ "$ELIGIBLE" = true ]; then
+            arm=true why="first-party infra-commons pin bump"
+          elif [ "$TOUCHES" != false ]; then
+            why="touches infra-commons but is not an eligible pin bump ($WHY)"
+          elif [ "$UT" = version-update:semver-patch ] || { [ "$MINOR" = true ] && [ "$UT" = version-update:semver-minor ]; }; then
+            arm=true why="$UT"
+          else
+            why="${UT:-no update-type}"
+          fi
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { arm=false why="no head commit to bind to"; }
+          echo "arm=$arm" >> "$GITHUB_OUTPUT"
+          if [ "$arm" = true ]; then echo "Eligible: $why"; else echo "Skipping: $why. Stays manual."; fi
+
+      - name: Enable auto-merge on the judged head
+        if: ${{ steps.decide.outputs.arm == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL:   ${{ github.event.pull_request.html_url }}
           MM:       ${{ inputs.merge_method }}
           HEAD_SHA: ${{ steps.pin.outputs.head-sha }}
         run: |
-          echo "Eligible (first-party infra-commons pin bump @ $HEAD_SHA) — enabling auto-merge on $PR_URL"
+          echo "Enabling auto-merge on $PR_URL @ $HEAD_SHA"
           if ! gh pr merge "$PR_URL" --auto --"$MM" --match-head-commit "$HEAD_SHA"; then
             echo "::warning::Could not enable auto-merge (is 'Allow auto-merge' ON, or did the head move?). PR left for a human." >&2
           fi
-
-      - name: Report skip
-        if: >-
-          steps.meta.outputs.update-type == 'version-update:semver-major' ||
-          (!inputs.include_minor && steps.meta.outputs.update-type == 'version-update:semver-minor') ||
-          (steps.pin.outcome == 'success' && steps.pin.outputs.eligible != 'true')
-        env:
-          UT:  ${{ steps.meta.outputs.update-type }}
-          WHY: ${{ steps.pin.outputs.reason }}
-        run: echo "Skipping ${UT:-no update-type}${WHY:+ ($WHY)} — stays manual."
