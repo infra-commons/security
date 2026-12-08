@@ -121,9 +121,11 @@ jobs:
       ${{ always() && (needs.disarm.result == 'success' || needs.disarm.result == 'skipped') &&
       github.actor == 'dependabot[bot]' && github.triggering_actor == 'dependabot[bot]' &&
       github.event.pull_request.user.login == 'dependabot[bot]' }}
-    # Only the newest run for a PR may arm; an older one is cancelled. Whatever a
-    # cancelled run armed is bound to the head it judged (--match-head-commit), and
-    # a later push's disarm, which no group can cancel, turns it off.
+    # Only the newest run for a PR may arm; an older one is cancelled. A cancelled
+    # run still runs the always() off-step below, so unless it had decided to arm it
+    # leaves nothing armed. What it did arm is bound to the head it judged
+    # (--match-head-commit), and a later push's disarm, which no group can cancel,
+    # turns that off.
     concurrency:
       group: dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
