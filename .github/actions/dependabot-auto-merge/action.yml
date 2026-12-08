@@ -1,8 +1,8 @@
 name: Dependabot first-party pin-bump check
 description: >-
   Read-only. Decides whether a Dependabot PR is nothing but first-party
-  `uses: infra-commons/...@<40-hex sha>` ref moves in workflow files
-  (infra-commons/meta#2014). dependabot-auto-merge-reusable.yml arms
+  `uses: infra-commons/...@<40-hex sha>` ref moves in workflow or action
+  files (infra-commons/meta#2014). dependabot-auto-merge-reusable.yml arms
   auto-merge on `eligible == 'true'`; anything unreadable is `false`.
 
 inputs:
@@ -24,8 +24,13 @@ outputs:
     description: Why not, when not eligible
     value: ${{ steps.check.outputs.reason }}
   head-sha:
-    description: The head commit read BEFORE the files; arm auto-merge on this SHA only
+    description: The head commit whose compare was judged; arm auto-merge on this SHA only
     value: ${{ steps.check.outputs.head-sha }}
+  touches-infra-commons:
+    description: >-
+      'false' only when no changed line names infra-commons in any form; anything
+      unreadable is 'true'. A minor/patch bump may skip the pin check only when 'false'.
+    value: ${{ steps.check.outputs.touches-infra-commons }}
 
 runs:
   using: composite

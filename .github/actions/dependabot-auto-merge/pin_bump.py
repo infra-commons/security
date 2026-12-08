@@ -15,7 +15,9 @@ import os
 import re
 import subprocess
 
-WORKFLOWS = ".github/workflows/"
+# What CI runs: the shape check covers all of it, not only workflow files.
+CI_DIRS = (".github/workflows/", ".github/actions/")
+CI_FILES = ("action.yml", "action.yaml")
 FILES_PAGE = 100
 _IC_USES_RE = re.compile(
     r"^(?P<lead> *(?:- +)?uses: +)(?P<path>infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
@@ -88,9 +90,13 @@ WEB_FLOW = "web-flow"
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
+def is_ci_file(name):
+    return name.startswith(CI_DIRS) or name.rsplit("/", 1)[-1] in CI_FILES
+
+
 def pin_bump_reason(api_files, others_allowed=False):
-    """None when every workflow file in a REST file list is only first-party SHA
-    moves, else why not. A file outside .github/workflows/ refuses unless
+    """None when every workflow or action file in a REST file list is only first-party
+    SHA moves, else why not. Any other file refuses unless
     `others_allowed` (the daily lane judges those by update type). Unreadable or
     possibly truncated lists refuse."""
     if not isinstance(api_files, list) or not api_files:
@@ -100,17 +106,17 @@ def pin_bump_reason(api_files, others_allowed=False):
     seen = 0
     for f in api_files:
         name = f.get("filename") or ""
-        if not name.startswith(WORKFLOWS):
+        if not is_ci_file(name):
             if others_allowed:
                 continue
-            return f"{name} is outside {WORKFLOWS}"
+            return f"{name} is not a workflow or action file"
         if f.get("status") != "modified" or not f.get("patch"):
             return f"{name} is not a plain modification with a readable patch"
         why = patch_is_uses_only(f["patch"])
         if why:
             return f"{name}: {why}"
         seen += 1
-    return None if seen else "the diff has no workflow file"
+    return None if seen else "the diff has no workflow or action file"
 
 
 def commits_reason(pr, cmp, repo):
@@ -188,10 +194,42 @@ def gh_json(path: str):
     return json.loads(r.stdout)
 
 
+def touches_infra_commons(api_files):
+    """False only when no changed line in the diff names infra-commons. Deliberately
+    broader than the pin regex: any case, quoting or punctuation counts, an escape
+    (backslash, %) counts, and an unreadable list or a workflow or action file
+    without a patch counts. Gates the minor/patch arm, which skips the pin check."""
+    if not isinstance(api_files, list) or not api_files or len(api_files) >= FILES_PAGE:
+        return True
+    for f in api_files:
+        patch = f.get("patch")
+        if not isinstance(patch, str) or not patch:
+            if is_ci_file(f.get("filename") or ""):
+                return True
+            # A `uses:` ref only takes effect from a workflow or action file, so a
+            # patchless file elsewhere (a large lockfile, routinely) cannot carry a
+            # live first-party pin. A patchless workflow or action file is touching.
+            continue
+        for line in patch.split("\n"):
+            text = line[1:].lower() if line[:1] in ("+", "-") else ""
+            if "\\" in text or "%" in text or "infracommons" in re.sub(r"[^a-z0-9]", "", text):
+                return True
+    return False
+
+
 def evaluate(repo: str, num: str):
-    """(eligible, reason, head_sha); see pin_bump_verdict()."""
-    why, head = pin_bump_verdict(gh_json, repo, num)
-    return why is None, why or "first-party infra-commons SHA pin bump", head
+    """(eligible, reason, head_sha, touches_infra_commons), all from the same reads:
+    the detector judges the compare of exactly the head the verdict returned."""
+    seen = {}
+
+    def fetch(path):
+        seen[path] = gh_json(path)
+        return seen[path]
+    why, head = pin_bump_verdict(fetch, repo, num)
+    base = ((seen.get(f"repos/{repo}/pulls/{num}") or {}).get("base") or {}).get("sha")
+    files = (seen.get(f"repos/{repo}/compare/{base}...{head}") or {}).get("files") if head else None
+    return (why is None, why or "first-party infra-commons SHA pin bump", head,
+            touches_infra_commons(files))
 
 
 def _clean(text: str) -> str:
@@ -201,9 +239,9 @@ def _clean(text: str) -> str:
 
 def main() -> None:
     try:
-        ok, reason, head = evaluate(os.environ["GH_REPO"], os.environ["PR_NUMBER"])
+        ok, reason, head, touches = evaluate(os.environ["GH_REPO"], os.environ["PR_NUMBER"])
     except Exception as exc:
-        ok, reason, head = False, f"check failed: {str(exc)[:120]}", ""
+        ok, reason, head, touches = False, f"check failed: {str(exc)[:120]}", "", True
     ok = ok and bool(SHA_RE.fullmatch(head))
     head, reason = (head if SHA_RE.fullmatch(head) else ""), _clean(reason)
     print(f"pin-bump check: {'ELIGIBLE' if ok else 'NOT ELIGIBLE'} — {reason}")
@@ -211,7 +249,9 @@ def main() -> None:
     if out:
         with open(out, "a", encoding="utf-8") as fh:
             # `eligible` last, so nothing written before it can stand in for it.
-            fh.write(f"head-sha={head}\nreason={reason}\neligible={'true' if ok else 'false'}\n")
+            fh.write(f"head-sha={head}\nreason={reason}\n"
+                     f"touches-infra-commons={'false' if touches is False else 'true'}\n"
+                     f"eligible={'true' if ok else 'false'}\n")
 
 
 if __name__ == "__main__":
