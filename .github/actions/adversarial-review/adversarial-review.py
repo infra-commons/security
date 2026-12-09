@@ -120,12 +120,37 @@ PROVIDERS = {
         # it is being compared with would make that comparison meaningless.
         "blocking_scope": "always",
     },
+    "foundry_claude": {
+        # Keyless Azure AI Foundry Claude leg (infra-commons/meta#2066). Calls the eastus2
+        # rolliq-foundry-claude AIServices resource over the native Anthropic Messages surface
+        # using a short-lived Microsoft Entra ID Bearer token minted via GitHub OIDC (`azure/login`).
+        # Opt-in per caller — existing `anthropic` callers are unchanged.
+        "model": "claude-sonnet-5-5",
+        "label": "Claude (Foundry)",
+        "marker": "<!-- adversarial-review-foundry-claude-bot -->",
+        "blocking_scope": "always",
+    },
+    "foundry_openai": {
+        # Keyless Azure AI Foundry OpenAI leg (infra-commons/meta#2066). Calls the existing
+        # australiaeast rolliq-foundry AIServices resource (`local_auth_enabled = false`) using a
+        # short-lived Microsoft Entra ID Bearer token minted via GitHub OIDC (`azure/login`).
+        # Opt-in per caller — existing `openai` callers are unchanged.
+        "model": "gpt-6.1-terra",
+        "label": "OpenAI (Foundry)",
+        "marker": "<!-- adversarial-review-foundry-openai-bot -->",
+        "blocking_scope": "always",
+    },
 }
 
 # OpenRouter speaks the OpenAI wire format only — there is no Anthropic-Messages endpoint — so
 # this is a `base_url` on the OpenAI SDK. Same constant and same value as the fleet's other
 # OpenRouter leg, infra-commons/meta `scripts/obsidian-tidy.py`.
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# Repo-pinned Azure AI Foundry endpoints (never caller-supplied — see action.yml).
+FOUNDRY_CLAUDE_BASE_URL = "https://rolliq-foundry-claude.services.ai.azure.com/anthropic"
+FOUNDRY_OPENAI_ENDPOINT = "https://rolliq-foundry.cognitiveservices.azure.com"
+FOUNDRY_OPENAI_API_VERSION = "2024-10-21"
 
 GITHUB_API = "https://api.github.com"
 
@@ -676,6 +701,103 @@ def call_openrouter(api_key: str, model: str, diff: str, context: str, system_pr
     return content
 
 
+def call_foundry_claude(bearer_token: str, model: str, diff: str, context: str, system_prompt: str) -> str:
+    """Anthropic Messages API on Azure AI Foundry (`rolliq-foundry-claude`), authenticated with
+    a short-lived Microsoft Entra ID Bearer token (`auth_token=`, never `api_key=`).
+
+    Uses `auth_token` so the SDK sends `Authorization: Bearer <token>` without `x-api-key`,
+    matching Foundry's Entra-only (`local_auth_enabled = false`) contract. Carries the exact same
+    empty-completion, refusal, and max_tokens fail-closed guards as `call_anthropic()`.
+    """
+    import anthropic
+
+    client = anthropic.Anthropic(auth_token=bearer_token, base_url=FOUNDRY_CLAUDE_BASE_URL)
+    message = client.messages.create(
+        model=model,
+        max_tokens=16384,
+        system=[{
+            "type": "text",
+            "text": system_prompt,
+            "cache_control": {"type": "ephemeral"},
+        }],
+        messages=[{"role": "user", "content": _build_user_content(diff, context)}],
+    )
+    usage = message.usage
+    print(
+        "usage: input={} output={} cache_read={} cache_write={}".format(
+            usage.input_tokens,
+            usage.output_tokens,
+            getattr(usage, "cache_read_input_tokens", 0),
+            getattr(usage, "cache_creation_input_tokens", 0),
+        ),
+        flush=True,
+    )
+    content = _response_text(message.content)
+    if not content or not content.strip():
+        raise RuntimeError(
+            f"{model} returned an empty completion (stop_reason="
+            f"{message.stop_reason!r}) — review did not run; not treating as clean."
+        )
+    if message.stop_reason == "refusal":
+        raise RuntimeError(
+            f"{model} declined the review (stop_reason='refusal', stop_details="
+            f"{getattr(message, 'stop_details', None)!r}) — not treating as clean."
+        )
+    if message.stop_reason == "max_tokens":
+        raise RuntimeError(
+            f"{model} hit the token budget before finishing the review "
+            "(stop_reason='max_tokens') — findings may be truncated; not treating as clean."
+        )
+    return content
+
+
+def call_foundry_openai(bearer_token: str, model: str, diff: str, context: str, system_prompt: str) -> str:
+    """Azure OpenAI on Azure AI Foundry (`rolliq-foundry`), authenticated with a short-lived
+    Microsoft Entra ID Bearer token (`azure_ad_token=`, never `api_key=`).
+
+    Carries the exact same `max_completion_tokens=16384`, empty-completion, and
+    `finish_reason == 'length'` fail-closed guards as `call_openai()`.
+    """
+    from openai import AzureOpenAI
+
+    client = AzureOpenAI(
+        azure_endpoint=FOUNDRY_OPENAI_ENDPOINT,
+        azure_ad_token=bearer_token,
+        api_version=FOUNDRY_OPENAI_API_VERSION,
+    )
+    response = client.chat.completions.create(
+        model=model,
+        max_completion_tokens=16384,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": _build_user_content(diff, context)},
+        ],
+    )
+    usage = response.usage
+    details = getattr(usage, "completion_tokens_details", None)
+    print(
+        "usage: input={} output={} reasoning={}".format(
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            getattr(details, "reasoning_tokens", 0),
+        ),
+        flush=True,
+    )
+    choice = response.choices[0]
+    content = choice.message.content
+    if not content or not content.strip():
+        raise RuntimeError(
+            f"{model} returned an empty completion (finish_reason="
+            f"{choice.finish_reason!r}) — review did not run; not treating as clean."
+        )
+    if choice.finish_reason == "length":
+        raise RuntimeError(
+            f"{model} hit the token budget before finishing the review "
+            "(finish_reason='length') — findings may be truncated; not treating as clean."
+        )
+    return content
+
+
 def run_review(provider: str, api_key: str, model: str, diff: str, context: str, system_prompt: str) -> str:
     if provider == "anthropic":
         return call_anthropic(api_key, model, diff, context, system_prompt)
@@ -683,6 +805,10 @@ def run_review(provider: str, api_key: str, model: str, diff: str, context: str,
         return call_openai(api_key, model, diff, context, system_prompt)
     if provider == "openrouter":
         return call_openrouter(api_key, model, diff, context, system_prompt)
+    if provider == "foundry_claude":
+        return call_foundry_claude(api_key, model, diff, context, system_prompt)
+    if provider == "foundry_openai":
+        return call_foundry_openai(api_key, model, diff, context, system_prompt)
     raise ValueError(f"Unknown provider: {provider!r}")
 
 

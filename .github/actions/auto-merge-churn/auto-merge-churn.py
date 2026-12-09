@@ -33,7 +33,7 @@ Anything else is a silent no-op — the PR simply waits for Kevin as before.
     workflow or action files, every changed line an `uses: infra-commons/...@<sha>`
     40-hex SHA move forward along that repo's default branch, in verified Dependabot
     commits — see `pin_bump_verdict()`. Anything unreadable fails closed.
-  - .github/actions/**, action.yml, action.yaml   <- the same guard: also what CI runs
+  - .github/actions/**, action.yml, action.yaml, Dockerfile   <- the same guard: also what CI runs
   - **/branch-rulesets.json, **/CODEOWNERS, scripts/apply-branch-rulesets.sh
   - clients-config repo entirely (belt-and-braces; callers also simply omit it)
   - dependabot major bumps never match the allowlist or carry the label, so
@@ -72,6 +72,7 @@ ALLOWED_AUTHORS = {"rolliqdotcom", "infra-commons-bot", "dependabot[bot]"}
 HARD_EXCLUDE = [
     ".github/workflows/**",
     ".github/actions/**", "action.yml", "action.yaml", "**/action.yml", "**/action.yaml",
+    "Dockerfile", "**/Dockerfile",  # a container action's image is code CI runs too
     "**/branch-rulesets.json", "branch-rulesets.json",
     "**/CODEOWNERS", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS",
     "scripts/apply-branch-rulesets.sh",

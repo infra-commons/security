@@ -1,0 +1,348 @@
+name: Adversarial review — Azure AI Foundry OIDC (reusable)
+
+# Keyless sibling to `adversarial-review-reusable.yml` (infra-commons/meta#2066).
+# Authenticates to Azure AI Foundry (`rolliq-foundry-claude` and `rolliq-foundry`) via
+# GitHub OIDC (`azure/login`) + short-lived Microsoft Entra ID Bearer tokens — zero
+# `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` secrets stored in GitHub.
+#
+# Kept as a separate reusable file rather than adding `id-token: write` to
+# `adversarial-review-reusable.yml`: GitHub validates reusable workflow permissions at
+# parse time across all jobs, so adding `id-token: write` there would cause
+# `startup_failure` for every `@main` caller in other orgs that does not declare it
+# (docs/local-secrets-model.md, meta#2068).
+#
+# Caller pattern (must trigger on `pull_request`):
+#   jobs:
+#     adversarial-review:
+#       permissions:
+#         contents: read
+#         pull-requests: write
+#         issues: write
+#         id-token: write
+#       uses: infra-commons/security/.github/workflows/adversarial-review-foundry-reusable.yml@<SHA>
+#       with:
+#         run-openai: true
+#         azure-client-id: ${{ vars.AZURE_REVIEW_CLIENT_ID }}
+#         azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+#         azure-subscription-id: ${{ vars.AZURE_MANAGEMENT_SUBSCRIPTION_ID }}
+#
+# Resulting checks: `<caller-job-id> / claude`, `/ openai` (if enabled), `/ gate`.
+
+permissions: {}
+
+on:
+  workflow_call:
+    inputs:
+      run-openai:
+        description: "Also run the second-opinion reviewer via Azure AI Foundry OpenAI (gpt-6.1-terra)."
+        type: boolean
+        required: false
+        default: false
+      azure-client-id:
+        description: "Entra ID app registration client ID (UUID) with Federated Identity Credential for the calling repo and Cognitive Services User / Cognitive Services OpenAI User on Foundry."
+        type: string
+        required: true
+      azure-tenant-id:
+        description: "Microsoft Entra ID tenant UUID."
+        type: string
+        required: true
+      azure-subscription-id:
+        description: "Azure subscription UUID holding the Foundry resources."
+        type: string
+        required: true
+    secrets:
+      INFRA_COMMONS_BOT_PRIVATE_KEY:
+        description: >-
+          Optional. The infra-commons-bot App's private key, forwarded by the caller so any
+          tracking issue filed by the gate (quota exhausted, degraded pass, or critical findings)
+          is added to the org's Project board Inbox (infra-commons/meta#1656).
+        required: false
+
+jobs:
+  # ── Claude reviewer (Azure AI Foundry, eastus2) ────────────────────────────
+  claude:
+    name: claude
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: >-
+      ${{ github.event.pull_request.head.repo.full_name == github.repository
+          && !(github.event.pull_request.user.login == 'dependabot[bot]'
+               && github.actor == 'dependabot[bot]') }}
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    outputs:
+      has_critical: ${{ steps.review.outputs.has_critical }}
+      outcome: ${{ steps.review.outputs.outcome }}
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+
+      - name: Mint Entra Bearer token for Foundry
+        id: foundry_token
+        run: |
+          set -euo pipefail
+          TOKEN=$(az account get-access-token --resource https://cognitiveservices.azure.com --query accessToken -o tsv)
+          echo "::add-mask::${TOKEN}"
+          echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
+
+      - id: review
+        uses: infra-commons/security/.github/actions/adversarial-review@01b8d2e1f8f881db922506994042ec73e0d305a3 # main@01b8d2e (security#237)
+        with:
+          provider: foundry_claude
+          api-key: ${{ steps.foundry_token.outputs.token }}
+          github-token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          repo: ${{ github.repository }}
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+
+  # ── Second-opinion reviewer (Azure AI Foundry OpenAI, australiaeast) ───────
+  openai:
+    name: openai
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: >-
+      ${{ inputs.run-openai
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && !(github.event.pull_request.user.login == 'dependabot[bot]'
+               && github.actor == 'dependabot[bot]') }}
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    outputs:
+      has_critical: ${{ steps.review.outputs.has_critical }}
+      outcome: ${{ steps.review.outputs.outcome }}
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+
+      - name: Mint Entra Bearer token for Foundry
+        id: foundry_token
+        run: |
+          set -euo pipefail
+          TOKEN=$(az account get-access-token --resource https://cognitiveservices.azure.com --query accessToken -o tsv)
+          echo "::add-mask::${TOKEN}"
+          echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
+
+      - id: review
+        uses: infra-commons/security/.github/actions/adversarial-review@01b8d2e1f8f881db922506994042ec73e0d305a3 # main@01b8d2e (security#237)
+        with:
+          provider: foundry_openai
+          api-key: ${{ steps.foundry_token.outputs.token }}
+          github-token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          repo: ${{ github.repository }}
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+
+  # ── Blocking gate (identical semantics and check name) ─────────────────────
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    needs: [claude, openai]
+    if: always()
+    permissions:
+      issues: write
+    env:
+      BOARD_APP_KEY_SET: ${{ secrets.INFRA_COMMONS_BOT_PRIVATE_KEY != '' }}
+    steps:
+      - name: Look up the quota tracking issue
+        id: quota_marker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          LABEL="security:quota-exhausted"
+          TITLE="[security] Adversarial review: provider quota exhausted"
+          COUNT=$(gh issue list --repo "$REPO" \
+                    --search "\"${TITLE}\" in:title label:\"${LABEL}\"" \
+                    --state open --json number --jq 'length' 2>/dev/null || echo "")
+          if [ "${COUNT:-0}" -gt 0 ] 2>/dev/null; then
+            echo "open=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "open=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Evaluate findings
+        id: evaluate
+        uses: infra-commons/security/.github/actions/adversarial-review-gate@01b8d2e1f8f881db922506994042ec73e0d305a3 # main@01b8d2e (security#237)
+        with:
+          claude-result: ${{ needs.claude.result }}
+          claude-has-critical: ${{ needs.claude.outputs.has_critical }}
+          claude-outcome: ${{ needs.claude.outputs.outcome }}
+          openai-result: ${{ needs.openai.result }}
+          openai-has-critical: ${{ needs.openai.outputs.has_critical }}
+          openai-outcome: ${{ needs.openai.outputs.outcome }}
+          run-openai: ${{ inputs.run-openai }}
+          is-fork: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          is-dependabot: ${{ github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]' }}
+          quota-marker-open: ${{ steps.quota_marker.outputs.open }}
+
+      - name: Record that the provider quota is exhausted
+        id: file_quota
+        if: ${{ always() && steps.evaluate.outputs.quota_exhausted == 'true' && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          UNAVAILABLE: ${{ steps.evaluate.outputs.unavailable }}
+        run: |
+          LABEL="security:quota-exhausted"
+          TITLE="[security] Adversarial review: provider quota exhausted"
+          if ! LABEL_ERR=$(gh label create "$LABEL" --repo "$REPO" --color D93F0B \
+            --description "Applied only by the adversarial-review gate's own token; its dedupe and lookup depend on that." \
+            --force 2>&1); then
+            echo "::warning::Could not provision the ${LABEL} label on ${REPO}: ${LABEL_ERR//$'\n'/ }"
+          fi
+          EXISTING=$(gh issue list --repo "$REPO" \
+            --search "\"${TITLE}\" in:title label:\"${LABEL}\"" \
+            --state open --json number --jq 'length')
+          if [ "${EXISTING}" -gt "0" ]; then
+            echo "Quota tracking issue already open — leaving it as the block signal."
+            exit 0
+          fi
+          BODY=$(printf '%s\n\n%s\n\n%s\n\n%s\n\n---\n%s' \
+            "## The adversarial reviewer's provider budget is exhausted" \
+            "[PR #${PR_NUMBER}](${PR_URL}) passed **without being reviewed**, because these reviewers reported an exhausted quota: **${UNAVAILABLE}**." \
+            "Unlike a rate limit, this does not clear by itself. **While this issue is open, further PRs will be BLOCKED** rather than merged unreviewed — that is deliberate: the first change is not held up, the tenth is not shipped unreviewed." \
+            "**To restore review:** top up the provider account or raise its spend cap, confirm a review runs, then close this issue. Closing it re-arms the one-time pass." \
+            "_Created automatically by the \`adversarial-review / gate\` workflow._")
+          ISSUE_URL=$(gh issue create --repo "$REPO" --title "${TITLE}" --body "$BODY" --label "$LABEL") || {
+            echo "::error::Could not file the quota-exhausted tracking issue with the ${LABEL} label on ${REPO}."
+            exit 1
+          }
+          echo "url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Record a degraded pass
+        id: file_degraded
+        if: ${{ always() && steps.evaluate.outputs.degraded == 'true' && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          UNAVAILABLE: ${{ steps.evaluate.outputs.unavailable }}
+        run: |
+          LABEL="security:degraded-pass"
+          TITLE="[security] Adversarial review passed degraded on PR #${PR_NUMBER}"
+          if ! LABEL_ERR=$(gh label create "$LABEL" --repo "$REPO" --color 5319E7 \
+            --description "Applied only by the adversarial-review gate's own token; its dedupe depends on that." \
+            --force 2>&1); then
+            echo "::warning::Could not provision the ${LABEL} label on ${REPO}: ${LABEL_ERR//$'\n'/ }"
+          fi
+          EXISTING=$(gh issue list --repo "$REPO" \
+            --search "\"${TITLE}\" in:title label:\"${LABEL}\"" \
+            --state open --json number --jq 'length')
+          if [ "${EXISTING}" -gt "0" ]; then
+            echo "Degraded-pass issue already open for PR #${PR_NUMBER} — skipping."
+            exit 0
+          fi
+          BODY=$(printf '%s\n\n%s\n\n%s\n\n---\n%s' \
+            "## Adversarial review passed with fewer reviewers than configured" \
+            "[PR #${PR_NUMBER}](${PR_URL}) passed the adversarial review gate, but these reviewers produced no verdict: **${UNAVAILABLE}**." \
+            "The gate passes in this state deliberately: a reviewer that did not complete produced no finding to weigh, and blocking every merge on a provider outage costs more than it buys. It is recorded here so the reduced coverage is visible rather than silent. Re-run the workflow once the provider is available if the change warrants a full review." \
+            "_Created automatically by the \`adversarial-review / gate\` workflow._")
+          ISSUE_URL=$(gh issue create --repo "$REPO" --title "${TITLE}" --body "$BODY" --label "$LABEL" \
+            || gh issue create --repo "$REPO" --title "${TITLE}" --body "$BODY")
+          echo "url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Create tracking issue for critical findings
+        id: file_critical
+        if: >-
+          ${{ always()
+              && (needs.claude.outputs.has_critical == 'true' || needs.openai.outputs.has_critical == 'true')
+              && github.event_name == 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          LABEL="security:critical-findings"
+          TITLE="[security] Critical findings on PR #${PR_NUMBER}"
+          if ! LABEL_ERR=$(gh label create "$LABEL" --repo "$REPO" --color B60205 \
+            --description "Applied only by the adversarial-review gate's own token; its dedupe depends on that." \
+            --force 2>&1); then
+            echo "::warning::Could not provision the ${LABEL} label on ${REPO}: ${LABEL_ERR//$'\n'/ }"
+          fi
+          EXISTING=$(gh issue list --repo "$REPO" \
+            --search "\"${TITLE}\" in:title label:\"${LABEL}\"" \
+            --state open --json number --jq 'length')
+          if [ "${EXISTING}" -gt "0" ]; then
+            echo "Tracking issue already open for PR #${PR_NUMBER} — skipping."
+            exit 0
+          fi
+          BODY=$(printf '%s\n\n%s\n\n%s\n\n---\n%s' \
+            "## Critical security findings — action required" \
+            "The adversarial AI security review identified **critical findings** on [PR #${PR_NUMBER}](${PR_URL}) that must be resolved before the PR can be merged." \
+            "**View findings:** See the adversarial review comment on [PR #${PR_NUMBER}](${PR_URL})." \
+            "_Created automatically by the \`adversarial-review / gate\` workflow. Close when the PR is updated and the gate passes._")
+          ISSUE_URL=$(gh issue create --repo "$REPO" --title "${TITLE}" --body "$BODY" --label "$LABEL" \
+            || gh issue create --repo "$REPO" --title "${TITLE}" --body "$BODY")
+          echo "url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Mint board intake App token
+        id: board-token
+        if: >-
+          ${{ always()
+              && env.BOARD_APP_KEY_SET == 'true'
+              && (steps.file_quota.outputs.url != ''
+                  || steps.file_degraded.outputs.url != ''
+                  || steps.file_critical.outputs.url != '') }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: Iv23liH9thgSIViTxbMV # gitleaks:allow
+          private-key: ${{ secrets.INFRA_COMMONS_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-organization-projects: write
+          permission-issues: read
+
+      - name: Fetch board intake helper
+        if: >-
+          ${{ always()
+              && (steps.file_quota.outputs.url != ''
+                  || steps.file_degraded.outputs.url != ''
+                  || steps.file_critical.outputs.url != '') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: infra-commons/security
+          ref: 01b8d2e1f8f881db922506994042ec73e0d305a3 # main@01b8d2e (security#237)
+          sparse-checkout: .github/actions/capture-findings/board_intake.py
+          path: .board-intake
+          persist-credentials: false
+
+      - name: Board newly filed issues to Inbox
+        if: >-
+          ${{ always()
+              && (steps.file_quota.outputs.url != ''
+                  || steps.file_degraded.outputs.url != ''
+                  || steps.file_critical.outputs.url != '') }}
+        env:
+          BOARD_APP_TOKEN: ${{ steps.board-token.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          QUOTA_URL: ${{ steps.file_quota.outputs.url }}
+          DEGRADED_URL: ${{ steps.file_degraded.outputs.url }}
+          CRITICAL_URL: ${{ steps.file_critical.outputs.url }}
+        run: |
+          URLS=()
+          for u in "$QUOTA_URL" "$DEGRADED_URL" "$CRITICAL_URL"; do
+            [ -n "$u" ] && URLS+=("$u")
+          done
+          if [ "${#URLS[@]}" -gt 0 ]; then
+            python3 .board-intake/.github/actions/capture-findings/board_intake.py \
+              --owner "$OWNER" "${URLS[@]}"
+          fi
