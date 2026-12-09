@@ -19,7 +19,11 @@ inputs:
     required: false
     default: ""
   anthropic-api-key:
-    description: "Anthropic API key for Claude Haiku triage (optional — falls back to pattern matching)"
+    description: "Anthropic API key (or Entra Bearer token when anthropic-base-url is set; optional — falls back to pattern matching)"
+    required: false
+    default: ""
+  anthropic-base-url:
+    description: "Optional Azure AI Foundry Anthropic base URL (uses auth_token + claude-sonnet-5-5 when set)"
     required: false
     default: ""
   repo:
@@ -69,7 +73,8 @@ runs:
       env:
         GH_TOKEN:          ${{ inputs.github-token }}
         APPROVE_TOKEN:     ${{ inputs.approve-token }}
-        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        ANTHROPIC_API_KEY:  ${{ inputs.anthropic-api-key }}
+        ANTHROPIC_BASE_URL: ${{ inputs.anthropic-base-url }}
         REPO:              ${{ inputs.repo }}
         RUN_URL:           ${{ inputs.run-url }}
         LOOKBACK_HOURS:    ${{ inputs.lookback-hours }}

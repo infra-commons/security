@@ -8,8 +8,15 @@ description: >-
 
 inputs:
   api-key:
-    description: "Anthropic API key"
+    description: "Anthropic API key (or Entra Bearer token when anthropic-base-url is set)"
     required: true
+  anthropic-base-url:
+    description: >-
+      Optional Azure AI Foundry Anthropic base URL (e.g.
+      https://rolliq-foundry-claude.services.ai.azure.com/anthropic). When set, api-key is
+      sent as an Entra Bearer auth_token to that Foundry endpoint instead of api.anthropic.com.
+    required: false
+    default: ""
   github-token:
     description: "GitHub token with issues:write"
     required: true
@@ -92,6 +99,7 @@ runs:
       shell: bash
       env:
         REVIEW_API_KEY: ${{ inputs.api-key }}
+        ANTHROPIC_BASE_URL: ${{ inputs.anthropic-base-url }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
         REPO: ${{ inputs.repo }}
         BEFORE_SHA: ${{ inputs.before-sha }}

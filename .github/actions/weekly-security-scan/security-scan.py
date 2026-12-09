@@ -615,10 +615,14 @@ def call_claude(
     import anthropic
 
     # 300 s read timeout prevents cost exhaustion on unexpectedly large codebases.
-    client = anthropic.Anthropic(
-        api_key=api_key,
-        timeout=httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0),
-    )
+    timeout = httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0)
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    if base_url:
+        if not (base_url.startswith("https://") and base_url.endswith(".services.ai.azure.com/anthropic")):
+            raise ValueError(f"Unsupported ANTHROPIC_BASE_URL: {base_url!r}")
+        client = anthropic.Anthropic(auth_token=api_key, base_url=base_url, timeout=timeout)
+    else:
+        client = anthropic.Anthropic(api_key=api_key, timeout=timeout)
     system = SYSTEM_PROMPT_TEMPLATE.format(
         chunk_description=_CHUNK_DESCRIPTIONS[chunk],
         suppression_context=suppression_context,

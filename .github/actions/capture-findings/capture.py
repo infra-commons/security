@@ -701,10 +701,14 @@ def _response_text(content_blocks) -> str:
 def review_diff(api_key: str, diff: str, context: str, suppression_context: str) -> str:
     import anthropic
 
-    client = anthropic.Anthropic(
-        api_key=api_key,
-        timeout=httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0),
-    )
+    timeout = httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0)
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    if base_url:
+        if not (base_url.startswith("https://") and base_url.endswith(".services.ai.azure.com/anthropic")):
+            raise ValueError(f"Unsupported ANTHROPIC_BASE_URL: {base_url!r}")
+        client = anthropic.Anthropic(auth_token=api_key, base_url=base_url, timeout=timeout)
+    else:
+        client = anthropic.Anthropic(api_key=api_key, timeout=timeout)
     msg = client.messages.create(
         model=_ANTHROPIC_MODEL,
         # 16384, not 4096. claude-sonnet-5 is a THINKING-capable model and its
