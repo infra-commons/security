@@ -24,7 +24,11 @@ inputs:
     required: false
     default: "anthropic"
   api-key:
-    description: "LLM provider API key (ai-review only)"
+    description: "LLM provider API key (or Entra Bearer token when anthropic-base-url is set; ai-review only)"
+    required: false
+    default: ""
+  anthropic-base-url:
+    description: "Optional Azure AI Foundry Anthropic base URL (ai-review only; sends api-key as auth_token)"
     required: false
     default: ""
   output-path:
@@ -149,6 +153,7 @@ runs:
         # leak failure mode (an Anthropic key embedded in OPENAI_API_KEY could
         # be sent to api.openai.com on the wrong code path).
         ANTHROPIC_API_KEY: ${{ inputs.provider == 'anthropic' && inputs.api-key || '' }}
+        ANTHROPIC_BASE_URL: ${{ inputs.provider == 'anthropic' && inputs.anthropic-base-url || '' }}
         OPENAI_API_KEY: ${{ inputs.provider == 'openai' && inputs.api-key || '' }}
         OUTPUT_PATH: ${{ inputs.output-path }}
         # create-issues / update-dashboard env

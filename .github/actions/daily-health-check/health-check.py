@@ -914,9 +914,17 @@ mechanical   = true for: clearly fixable with a small edit to a workflow/config 
                = false for: code logic bugs, unclear failures, multi-file changes needed."""
 
     try:
-        client = anthropic_sdk.Anthropic(api_key=api_key)
+        base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+        if base_url:
+            if not (base_url.startswith("https://") and base_url.endswith(".services.ai.azure.com/anthropic")):
+                raise ValueError(f"Unsupported ANTHROPIC_BASE_URL: {base_url!r}")
+            client = anthropic_sdk.Anthropic(auth_token=api_key, base_url=base_url)
+            triage_model = _AUTOFIX_MODEL
+        else:
+            client = anthropic_sdk.Anthropic(api_key=api_key)
+            triage_model = _TRIAGE_MODEL
         msg = client.messages.create(
-            model=_TRIAGE_MODEL,
+            model=triage_model,
             # Haiku 5.5 thinks adaptively by default, and thinking tokens count
             # against this budget. The JSON answer is ~150 tokens; at the old 512
             # the reasoning could spend the budget first, trip the stop_reason
@@ -1049,7 +1057,13 @@ Respond ONLY with a JSON object, no prose or markdown:
 If you cannot identify a single confident fix, return: {{"old_string": null}}"""
 
     try:
-        client = anthropic_sdk.Anthropic(api_key=api_key)
+        base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+        if base_url:
+            if not (base_url.startswith("https://") and base_url.endswith(".services.ai.azure.com/anthropic")):
+                raise ValueError(f"Unsupported ANTHROPIC_BASE_URL: {base_url!r}")
+            client = anthropic_sdk.Anthropic(auth_token=api_key, base_url=base_url)
+        else:
+            client = anthropic_sdk.Anthropic(api_key=api_key)
         msg = client.messages.create(
             model=_AUTOFIX_MODEL,
             # Same reason as diagnose_with_claude(): Sonnet 5.5 thinks adaptively
