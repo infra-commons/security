@@ -918,7 +918,15 @@ mechanical   = true for: clearly fixable with a small edit to a workflow/config 
         if base_url:
             if not (base_url.startswith("https://") and base_url.endswith(".services.ai.azure.com/anthropic")):
                 raise ValueError(f"Unsupported ANTHROPIC_BASE_URL: {base_url!r}")
-            client = anthropic_sdk.Anthropic(auth_token=api_key, base_url=base_url)
+            # anthropic==0.49.0 reads os.environ["ANTHROPIC_API_KEY"] and sends X-Api-Key
+            # alongside Authorization: Bearer when auth_token is passed; Azure AI Foundry
+            # with local_auth_enabled=false rejects X-Api-Key with 401.
+            saved_key = os.environ.pop("ANTHROPIC_API_KEY", None)
+            try:
+                client = anthropic_sdk.Anthropic(auth_token=api_key, base_url=base_url)
+            finally:
+                if saved_key is not None:
+                    os.environ["ANTHROPIC_API_KEY"] = saved_key
             triage_model = _AUTOFIX_MODEL
         else:
             client = anthropic_sdk.Anthropic(api_key=api_key)
@@ -1061,7 +1069,12 @@ If you cannot identify a single confident fix, return: {{"old_string": null}}"""
         if base_url:
             if not (base_url.startswith("https://") and base_url.endswith(".services.ai.azure.com/anthropic")):
                 raise ValueError(f"Unsupported ANTHROPIC_BASE_URL: {base_url!r}")
-            client = anthropic_sdk.Anthropic(auth_token=api_key, base_url=base_url)
+            saved_key = os.environ.pop("ANTHROPIC_API_KEY", None)
+            try:
+                client = anthropic_sdk.Anthropic(auth_token=api_key, base_url=base_url)
+            finally:
+                if saved_key is not None:
+                    os.environ["ANTHROPIC_API_KEY"] = saved_key
         else:
             client = anthropic_sdk.Anthropic(api_key=api_key)
         msg = client.messages.create(

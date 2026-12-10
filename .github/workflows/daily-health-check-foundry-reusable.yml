@@ -167,7 +167,7 @@ jobs:
           echo "::add-mask::${TOKEN}"
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
-      - uses: infra-commons/security/.github/actions/daily-health-check@120f6a6fd5363bfe5a3041abb65fe5d2f87bf6ff # main@120f6a6 (security#239)
+      - uses: infra-commons/security/.github/actions/daily-health-check@2095ff37813d8cba1b11b95387549be4de3df86e # main@2095ff3 (security#241)
         with:
           github-token:       ${{ github.token }}
           approve-token:      ${{ steps.approver.outputs.token }}
