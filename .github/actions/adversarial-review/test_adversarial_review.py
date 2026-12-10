@@ -525,6 +525,7 @@ def test_foundry_claude_uses_auth_token_and_foundry_base_url(monkeypatch):
     assert _Client.init_kwargs == {
         "auth_token": "entra-jwt",
         "base_url": adv.FOUNDRY_CLAUDE_BASE_URL,
+        "max_retries": adv.FOUNDRY_MAX_RETRIES,
     }
     assert "api_key" not in _Client.init_kwargs
     assert adv.FOUNDRY_CLAUDE_BASE_URL == "https://rolliq-foundry-claude.services.ai.azure.com/anthropic"
@@ -573,6 +574,7 @@ def test_foundry_openai_uses_azure_ad_token_and_foundry_endpoint(monkeypatch):
         "azure_endpoint": adv.FOUNDRY_OPENAI_ENDPOINT,
         "azure_ad_token": "entra-jwt",
         "api_version": adv.FOUNDRY_OPENAI_API_VERSION,
+        "max_retries": adv.FOUNDRY_MAX_RETRIES,
     }
     assert "api_key" not in _AzureClient.init_kwargs
     assert _Completions.kwargs["max_completion_tokens"] == 16384
