@@ -1,0 +1,44 @@
+name: Security
+
+# The dual-model adversarial PR review on this repo's own PRs (infra-commons/meta#2056).
+# Same shape as infra-commons/meta's security.yml, which has been the fleet's working caller.
+#
+# Keys: ANTHROPIC_API_KEY and OPENAI_API_KEY are infra-commons org secrets visible only to
+# selected repos, delivered from the box vault by infra-commons/meta's
+# scripts/vault-gh-secrets.py. They are never set by hand.
+#
+# Advisory, not a required check on main. paths-ignore makes a prose-only PR skip this
+# workflow, and a filtered *required* check would hang a PR forever.
+#
+# The reusable is called by full SHA, never as ./.github/...: a local ref would let a PR
+# rewrite the reviewer that reviews it. The pin is held at or above devops-manifest.yaml's
+# canonical.adversarial_review floor in infra-commons/meta.
+#
+# Dependabot PRs: the reusable skips both model jobs, and its gate handles them itself.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - '**/*.md'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  adversarial-review:
+    name: adversarial-review
+    if: "!github.event.pull_request.draft"
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    uses: infra-commons/security/.github/workflows/adversarial-review-reusable.yml@3d2b5fae1d46aa4297aa99ef76f6abcdf7675539 # main @ 3d2b5fa, same pin as infra-commons/meta
+    with:
+      run-openai: true
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
