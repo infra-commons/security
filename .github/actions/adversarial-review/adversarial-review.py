@@ -152,6 +152,27 @@ FOUNDRY_CLAUDE_BASE_URL = "https://rolliq-foundry-claude.services.ai.azure.com/a
 FOUNDRY_OPENAI_ENDPOINT = "https://rolliq-foundry.cognitiveservices.azure.com"
 FOUNDRY_OPENAI_API_VERSION = "2024-10-21"
 
+# Retries on the Foundry clients, above the SDKs' default of 2. Both Foundry legs share one
+# low-capacity deployment per model across every consuming repo, so a batch of PRs opened
+# together 429s on token-per-minute limits that clear within a minute or two
+# (infra-commons/meta#2076: the default 2 retries spent ~65 s and gave up). The SDKs already
+# back off exponentially with jitter and honour `retry-after`, so this is only the bound —
+# worst case a few minutes, well inside the job's 20-minute timeout. A request still
+# rate-limited after this fails open via `_is_infra_error`, as any other provider's does.
+FOUNDRY_MAX_RETRIES = 6
+
+# Which SDK's exception types each provider raises. The error classifiers below branch on
+# this, not on the provider name: matching raw names let the Foundry providers (#237) fall
+# through both classifiers, so a transient 429 crashed the job instead of failing open
+# (infra-commons/meta#2076). A test asserts every PROVIDERS key has an entry here.
+_SDK_FAMILY = {
+    "anthropic": "anthropic",
+    "foundry_claude": "anthropic",
+    "openai": "openai",
+    "openrouter": "openai",
+    "foundry_openai": "openai",
+}
+
 GITHUB_API = "https://api.github.com"
 
 # Explicit timeout on every GitHub API call — without it a hung connection
@@ -711,7 +732,11 @@ def call_foundry_claude(bearer_token: str, model: str, diff: str, context: str, 
     """
     import anthropic
 
-    client = anthropic.Anthropic(auth_token=bearer_token, base_url=FOUNDRY_CLAUDE_BASE_URL)
+    client = anthropic.Anthropic(
+        auth_token=bearer_token,
+        base_url=FOUNDRY_CLAUDE_BASE_URL,
+        max_retries=FOUNDRY_MAX_RETRIES,
+    )
     message = client.messages.create(
         model=model,
         max_tokens=16384,
@@ -764,6 +789,7 @@ def call_foundry_openai(bearer_token: str, model: str, diff: str, context: str, 
         azure_endpoint=FOUNDRY_OPENAI_ENDPOINT,
         azure_ad_token=bearer_token,
         api_version=FOUNDRY_OPENAI_API_VERSION,
+        max_retries=FOUNDRY_MAX_RETRIES,
     )
     response = client.chat.completions.create(
         model=model,
@@ -1581,11 +1607,12 @@ def _is_quota_error(provider: str, exc: Exception) -> bool:
     # Only trust the marker when it came from the provider's own error type.
     # A RuntimeError whose message happens to contain the phrase is not a
     # billing signal, and must not be able to escalate the gate.
+    family = _SDK_FAMILY.get(provider)
     try:
-        if provider == "anthropic":
+        if family == "anthropic":
             import anthropic as _ant
             return isinstance(exc, _ant.APIStatusError)
-        if provider in ("openai", "openrouter"):
+        if family == "openai":
             import openai as _oai
             return isinstance(exc, _oai.APIStatusError)
     except ImportError:  # pragma: no cover — the SDK is installed by action.yml
@@ -1601,14 +1628,15 @@ def _is_infra_error(provider: str, exc: Exception) -> bool:
     would route budget exhaustion onto the transient path and silently keep it
     there for the rest of the billing period.
     """
-    if provider == "anthropic":
+    family = _SDK_FAMILY.get(provider)
+    if family == "anthropic":
         import anthropic as _ant
         if isinstance(exc, (_ant.RateLimitError, _ant.APIConnectionError, _ant.APITimeoutError)):
             return True
         if isinstance(exc, _ant.APIStatusError) and exc.status_code >= 500:
             return True
-    elif provider in ("openai", "openrouter"):
-        # OpenRouter is reached through the OpenAI SDK, so it raises the same exception types.
+    elif family == "openai":
+        # OpenRouter and Foundry OpenAI are reached through the OpenAI SDK, so it raises the same exception types.
         #
         # NOTE WHAT THIS DOES NOT COVER, rather than leaving it to be found later: OpenRouter
         # signals exhausted credit with HTTP 402, and its wording is not among `_QUOTA_MARKERS`

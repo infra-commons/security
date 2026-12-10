@@ -166,3 +166,40 @@ def test_openai_quota_is_checked_before_the_infra_path_would_claim_it():
     quota_at = source.index("if _is_quota_error(provider, exc):")
     infra_at = source.index("if _is_infra_error(provider, exc):")
     assert quota_at < infra_at, "quota must be classified before the infra fallback"
+
+
+# ── Foundry providers classify like their SDK family (infra-commons/meta#2076) ─
+
+
+def test_foundry_openai_rate_limit_fails_open_not_crashes():
+    """The live 429 from the shared Foundry deployment. Before the fix neither
+    classifier knew `foundry_openai`, so this propagated and hard-failed the job,
+    and two such legs in one burst blocked the gate outright."""
+    exc = _openai_status_error(
+        "Error code: 429 - {'error': {'message': 'Your requests to gpt-6.1-terra for "
+        "gpt-6.1-terra in australiaeast have exceeded token rate limit.', "
+        "'type': 'too_many_requests', 'code': 'rate_limit_exceeded'}}"
+    )
+    rate_limited = openai.RateLimitError("rate_limit_exceeded", response=exc.response, body=None)
+    assert adv._is_quota_error("foundry_openai", rate_limited) is False
+    assert adv._is_infra_error("foundry_openai", rate_limited) is True
+
+
+def test_foundry_claude_rate_limit_fails_open():
+    exc = _anthropic_status_error("rate_limit_error", status=429)
+    rate_limited = anthropic.RateLimitError("rate_limit_error", response=exc.response, body=None)
+    assert adv._is_infra_error("foundry_claude", rate_limited) is True
+
+
+def test_foundry_openai_quota_exhaustion_is_a_quota_error():
+    exc = _openai_status_error(
+        "Error code: 429 - {'error': {'code': 'insufficient_quota', 'message': "
+        "'You exceeded your current quota.'}}"
+    )
+    assert adv._is_quota_error("foundry_openai", exc) is True
+
+
+def test_every_provider_has_an_sdk_family():
+    """A provider missing here falls through both classifiers and turns every
+    transient provider error into a crashed job — the #2076 regression."""
+    assert set(adv.PROVIDERS) <= set(adv._SDK_FAMILY)
