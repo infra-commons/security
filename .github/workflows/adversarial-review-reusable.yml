@@ -334,7 +334,7 @@ jobs:
       # rules). Do not carry this sentence forward unverified — re-derive it per bump.
       - name: Evaluate findings
         id: evaluate
-        uses: infra-commons/security/.github/actions/adversarial-review-gate@2f882037d0b05990dcd9bc26101fbf56e6ee5ae8 # = main@2f88203 (security#203)
+        uses: infra-commons/security/.github/actions/adversarial-review-gate@7b63a9f0b18c684a5b9dda7845108fda514d021f # = main@2f88203 (security#203)
         with:
           claude-result: ${{ needs.claude.result }}
           claude-has-critical: ${{ needs.claude.outputs.has_critical }}

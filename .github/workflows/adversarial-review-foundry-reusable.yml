@@ -176,7 +176,7 @@ jobs:
 
       - name: Evaluate findings
         id: evaluate
-        uses: infra-commons/security/.github/actions/adversarial-review-gate@01b8d2e1f8f881db922506994042ec73e0d305a3 # main@01b8d2e (security#237)
+        uses: infra-commons/security/.github/actions/adversarial-review-gate@7b63a9f0b18c684a5b9dda7845108fda514d021f # main@01b8d2e (security#237)
         with:
           claude-result: ${{ needs.claude.result }}
           claude-has-critical: ${{ needs.claude.outputs.has_critical }}
