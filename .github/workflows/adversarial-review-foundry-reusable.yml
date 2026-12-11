@@ -92,7 +92,7 @@ jobs:
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@01b8d2e1f8f881db922506994042ec73e0d305a3 # main@01b8d2e (security#237)
+        uses: infra-commons/security/.github/actions/adversarial-review@1eb7183238562467ec70f6a8dcbc81fdd2feb3f0 # main@1eb7183 (security#243)
         with:
           provider: foundry_claude
           api-key: ${{ steps.foundry_token.outputs.token }}
@@ -136,7 +136,7 @@ jobs:
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@01b8d2e1f8f881db922506994042ec73e0d305a3 # main@01b8d2e (security#237)
+        uses: infra-commons/security/.github/actions/adversarial-review@1eb7183238562467ec70f6a8dcbc81fdd2feb3f0 # main@1eb7183 (security#243)
         with:
           provider: foundry_openai
           api-key: ${{ steps.foundry_token.outputs.token }}
