@@ -5,6 +5,11 @@ updates:
     directory: "/pentest"
     schedule:
       interval: weekly
+    # requirements.txt is a hash-pinned lock (regenerated with uv, see its header); Dependabot
+    # rewrites the hashes when it bumps a line. The cooldown keeps it as far behind new releases
+    # as the lock's --exclude-newer.
+    cooldown:
+      default-days: 14
     groups:
       # Batch minor/patch bumps into one weekly PR; majors open individually.
       pip-minor-patch:
