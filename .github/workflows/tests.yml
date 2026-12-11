@@ -262,3 +262,27 @@ jobs:
 
       - name: Run tests
         run: python -m pytest cve-watch -q
+
+  pentest:
+    name: pentest toolkit unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        # The toolkit's own requirements, as every caller installs them, then the test runner
+        # in a separate call so the requirements file stays installable on its own.
+        run: |
+          pip install -r pentest/requirements.txt
+          pip install pytest==8.3.4
+
+      - name: Run tests
+        # Includes test_allowlist.py, the guard that keeps production hosts unreachable
+        # without --force. Fleet callers run the toolkit from a pinned SHA of this repo,
+        # so this is the check between an edit to pentest/ and their next pin bump.
+        run: python -m pytest pentest/tests -q
