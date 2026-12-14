@@ -23,6 +23,7 @@ name: DAST scan (Nuclei, reusable)
 #       with:
 #         target_url: ${{ vars.ROLLIQ_TEST_URL }}
 #         auth_path: /transcripts        # optional; omit to skip the authed pass
+#         health_path: /healthz          # optional; default /health
 #         suppressions_path: .github/dast-suppressions.yml
 #       secrets:
 #         auth_bearer_token: ${{ secrets.ROLLIQ_TEST_TRANSCRIPT_UPLOAD_SECRET }}
@@ -50,6 +51,15 @@ on:
         type: string
         required: false
         default: ""
+      health_path:
+        description: >-
+          Path, appended to target_url, that the pre-scan health check GETs; it
+          must answer HTTP 200 or the scan aborts. Must start with / and hold
+          only [A-Za-z0-9._~/-] (no query). Default /health; use e.g. /healthz,
+          or / for a site whose root is its health signal.
+        type: string
+        required: false
+        default: /health
       min_severity:
         description: >-
           Minimum Nuclei severity to scan for: templates at this severity and
@@ -155,11 +165,19 @@ jobs:
           echo "NUCLEI_SEVERITIES=$band" >> "$GITHUB_ENV"
           echo "Nuclei severity band: $band"
 
+      # health_path reaches the script through env, never spliced into run:. The
+      # leading-/ check keeps it a path on the validated host, not a new authority.
       - name: Health-check target before scanning
+        env:
+          HEALTH_PATH: ${{ inputs.health_path }}
         run: |
-          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "$TARGET_URL/health" || echo "000")
+          if [[ ! "$HEALTH_PATH" =~ ^/[A-Za-z0-9._~/-]*$ ]]; then
+            echo "::error::health_path must start with / and contain only [A-Za-z0-9._~/-]." >&2
+            exit 1
+          fi
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "${TARGET_URL}${HEALTH_PATH}" || echo "000")
           if [[ "$STATUS" != "200" ]]; then
-            echo "Error: /health returned HTTP $STATUS — aborting to avoid scanning a degraded target." >&2
+            echo "Error: $HEALTH_PATH returned HTTP $STATUS — aborting to avoid scanning a degraded target." >&2
             exit 1
           fi
           echo "Target healthy (HTTP 200)"
