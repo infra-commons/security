@@ -286,3 +286,24 @@ jobs:
         # without --force. Fleet callers run the toolkit from a pinned SHA of this repo,
         # so this is the check between an edit to pentest/ and their next pin bump.
         run: python -m pytest pentest/tests -q
+
+  dast:
+    name: dast reusable unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        # pyyaml is what the reusable's triage step installs too; here it parses
+        # the workflow so the tests can run its health-check script directly.
+        run: pip install pytest==8.3.4 pyyaml==6.0.2
+
+      - name: Run tests
+        # dast-scan-reusable.yml has no trigger of its own, so these wiring tests
+        # are the only check between an edit to it and a caller's next repin.
+        run: python -m pytest dast/tests -q
