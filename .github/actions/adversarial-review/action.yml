@@ -15,6 +15,12 @@ inputs:
       minted via GitHub OIDC (`azure/login`), never a static API key (infra-commons/meta#2066).
     required: false
     default: anthropic
+  foundry-account:
+    description: >-
+      Whose Azure AI Foundry account the foundry_* providers use — rolliq | cashbucket. A name
+      from a fixed list in `adversarial-review.py`, never an address. Unknown names fail the run.
+    required: false
+    default: rolliq
   api-key:
     description: "API key for direct providers, or Entra ID Bearer token (scope https://cognitiveservices.azure.com/.default) for foundry_claude / foundry_openai"
     required: true
@@ -70,6 +76,7 @@ runs:
       shell: bash
       env:
         PROVIDER: ${{ inputs.provider }}
+        FOUNDRY_ACCOUNT: ${{ inputs.foundry-account }}
         REVIEW_API_KEY: ${{ inputs.api-key }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PR_NUMBER: ${{ inputs.pr-number }}

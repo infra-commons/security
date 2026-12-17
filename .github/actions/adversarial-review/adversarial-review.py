@@ -147,9 +147,18 @@ PROVIDERS = {
 # OpenRouter leg, infra-commons/meta `scripts/obsidian-tidy.py`.
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-# Repo-pinned Azure AI Foundry endpoints (never caller-supplied — see action.yml).
-FOUNDRY_CLAUDE_BASE_URL = "https://rolliq-foundry-claude.services.ai.azure.com/anthropic"
-FOUNDRY_OPENAI_ENDPOINT = "https://rolliq-foundry.cognitiveservices.azure.com"
+# Repo-pinned Azure AI Foundry endpoints (never caller-supplied — see action.yml). A caller
+# picks an account by NAME through FOUNDRY_ACCOUNT, so each org's usage bills to itself.
+FOUNDRY_ACCOUNTS = {
+    "rolliq": {
+        "claude": "https://rolliq-foundry-claude.services.ai.azure.com/anthropic",
+        "openai": "https://rolliq-foundry.cognitiveservices.azure.com",
+    },
+    "cashbucket": {
+        "claude": "https://cashbucket-foundry-claude.services.ai.azure.com/anthropic",
+        "openai": "https://cashbucket-foundry.cognitiveservices.azure.com",
+    },
+}
 FOUNDRY_OPENAI_API_VERSION = "2024-10-21"
 
 # Retries on the Foundry clients, above the SDKs' default of 2. Both Foundry legs share one
@@ -160,6 +169,18 @@ FOUNDRY_OPENAI_API_VERSION = "2024-10-21"
 # worst case a few minutes, well inside the job's 20-minute timeout. A request still
 # rate-limited after this fails open via `_is_infra_error`, as any other provider's does.
 FOUNDRY_MAX_RETRIES = 6
+
+
+def foundry_endpoint(kind: str) -> str:
+    """The pinned `claude` or `openai` endpoint of the chosen account; unset means rolliq.
+
+    An unknown name raises: falling back would bill another org without saying so.
+    """
+    account = os.environ.get("FOUNDRY_ACCOUNT", "").strip() or "rolliq"
+    if account not in FOUNDRY_ACCOUNTS:
+        raise ValueError(f"FOUNDRY_ACCOUNT must be one of {list(FOUNDRY_ACCOUNTS)}, got {account!r}")
+    return FOUNDRY_ACCOUNTS[account][kind]
+
 
 # Which SDK's exception types each provider raises. The error classifiers below branch on
 # this, not on the provider name: matching raw names let the Foundry providers (#237) fall
@@ -734,7 +755,7 @@ def call_foundry_claude(bearer_token: str, model: str, diff: str, context: str, 
 
     client = anthropic.Anthropic(
         auth_token=bearer_token,
-        base_url=FOUNDRY_CLAUDE_BASE_URL,
+        base_url=foundry_endpoint("claude"),
         max_retries=FOUNDRY_MAX_RETRIES,
     )
     message = client.messages.create(
@@ -786,7 +807,7 @@ def call_foundry_openai(bearer_token: str, model: str, diff: str, context: str, 
     from openai import AzureOpenAI
 
     client = AzureOpenAI(
-        azure_endpoint=FOUNDRY_OPENAI_ENDPOINT,
+        azure_endpoint=foundry_endpoint("openai"),
         azure_ad_token=bearer_token,
         api_version=FOUNDRY_OPENAI_API_VERSION,
         max_retries=FOUNDRY_MAX_RETRIES,
