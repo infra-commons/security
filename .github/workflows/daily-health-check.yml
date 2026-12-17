@@ -8,6 +8,10 @@ name: Daily health check (Dependabot only)
 on:
   schedule:
     - cron: '0 8 * * *'   # 08:00 UTC daily
+  # `main` requires an up-to-date branch, so each merge puts the other open PRs behind.
+  # Running again on that merge updates the next one, so the queue drains by itself.
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:
