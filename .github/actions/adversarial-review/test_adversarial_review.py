@@ -524,11 +524,33 @@ def test_foundry_claude_uses_auth_token_and_foundry_base_url(monkeypatch):
     assert out == "ok"
     assert _Client.init_kwargs == {
         "auth_token": "entra-jwt",
-        "base_url": adv.FOUNDRY_CLAUDE_BASE_URL,
+        "base_url": "https://rolliq-foundry-claude.services.ai.azure.com/anthropic",
         "max_retries": adv.FOUNDRY_MAX_RETRIES,
     }
     assert "api_key" not in _Client.init_kwargs
-    assert adv.FOUNDRY_CLAUDE_BASE_URL == "https://rolliq-foundry-claude.services.ai.azure.com/anthropic"
+
+
+@pytest.mark.parametrize("value", [None, "", "rolliq"])
+def test_foundry_account_defaults_to_rolliq(monkeypatch, value):
+    """Existing callers set nothing, and must keep the endpoints they had before the choice."""
+    monkeypatch.delenv("FOUNDRY_ACCOUNT", raising=False)
+    if value is not None:
+        monkeypatch.setenv("FOUNDRY_ACCOUNT", value)
+    assert adv.foundry_endpoint("claude") == "https://rolliq-foundry-claude.services.ai.azure.com/anthropic"
+    assert adv.foundry_endpoint("openai") == "https://rolliq-foundry.cognitiveservices.azure.com"
+
+
+def test_foundry_account_cashbucket_uses_only_its_own_endpoints(monkeypatch):
+    monkeypatch.setenv("FOUNDRY_ACCOUNT", "cashbucket")
+    assert adv.foundry_endpoint("claude") == "https://cashbucket-foundry-claude.services.ai.azure.com/anthropic"
+    assert adv.foundry_endpoint("openai") == "https://cashbucket-foundry.cognitiveservices.azure.com"
+
+
+@pytest.mark.parametrize("value", ["Cashbucket", "klsjapan", "https://evil.example.com"])
+def test_foundry_account_unknown_fails_instead_of_using_rolliq(monkeypatch, value):
+    monkeypatch.setenv("FOUNDRY_ACCOUNT", value)
+    with pytest.raises(ValueError, match="FOUNDRY_ACCOUNT must be one of"):
+        adv.foundry_endpoint("claude")
 
 
 def test_foundry_claude_refusal_and_truncation_fail_closed(monkeypatch):
@@ -571,7 +593,7 @@ def test_foundry_openai_uses_azure_ad_token_and_foundry_endpoint(monkeypatch):
     out = adv.run_review("foundry_openai", "entra-jwt", "gpt-6.1-terra", "diff", "ctx", "sys")
     assert out == "ok"
     assert _AzureClient.init_kwargs == {
-        "azure_endpoint": adv.FOUNDRY_OPENAI_ENDPOINT,
+        "azure_endpoint": "https://rolliq-foundry.cognitiveservices.azure.com",
         "azure_ad_token": "entra-jwt",
         "api_version": adv.FOUNDRY_OPENAI_API_VERSION,
         "max_retries": adv.FOUNDRY_MAX_RETRIES,

@@ -35,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -1638,9 +1639,28 @@ def _pin_bump_reason(api_files, others_allowed=False):
     return None if seen else "the diff has no workflow or action file"
 
 
-def _commits_reason(pr, cmp, repo):
+def _is_dependabot_commit(c):
+    return (c.get("author") or {}).get("login") == _DEPENDABOT
+
+
+def _base_merge_reason(fetch, repo, base_ref, prev_sha, c):
+    """None when `c` has the shape GitHub's "Update branch" button makes: base merged
+    into the PR branch on top of the PR's previous commit. The shape does not prove the
+    merge's content (a conflict resolved in the web editor looks the same), so a caller
+    that accepts one must judge every file of the final diff."""
+    parents = [p.get("sha") or "" for p in c.get("parents") or []]
+    if len(parents) != 2 or parents[0] != prev_sha or not _SHA_RE.fullmatch(parents[1]):
+        return "is neither Dependabot's nor a merge of the base branch"
+    status = fetch(f"repos/{repo}/compare/{base_ref}...{parents[1]}").get("status")
+    if not base_ref or status not in ("behind", "identical"):
+        return "merges a commit that is not on the base branch"
+    return None
+
+
+def _commits_reason(pr, cmp, repo, fetch):
     """None when Dependabot opened the PR from this repository and every commit in
-    `cmp` (compare base...head) is Dependabot's, committed by GitHub and verified."""
+    `cmp` (compare base...head) is committed by GitHub, verified, and either
+    Dependabot's or a merge of the base branch on top of Dependabot's."""
     if (pr.get("user") or {}).get("login") != _DEPENDABOT:
         return "the PR was not opened by Dependabot"
     if ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo:
@@ -1650,12 +1670,19 @@ def _commits_reason(pr, cmp, repo):
         return "the PR's commits could not all be read"
     if commits[-1].get("sha") != pr["head"]["sha"]:
         return "the compared commits do not end at the head"
+    prev = ""
     for c in commits:
+        short = str(c.get("sha"))[:12]
         verified = ((c.get("commit") or {}).get("verification") or {}).get("verified")
-        if ((c.get("author") or {}).get("login") != _DEPENDABOT
-                or (c.get("committer") or {}).get("login") != _WEB_FLOW
-                or verified is not True):
-            return f"commit {str(c.get('sha'))[:12]} is not a verified Dependabot commit"
+        if (c.get("committer") or {}).get("login") != _WEB_FLOW or verified is not True:
+            return f"commit {short} is not a verified Dependabot commit"
+        if not _is_dependabot_commit(c):
+            # The first commit has no predecessor, so it must be Dependabot's.
+            why = (_base_merge_reason(fetch, repo, (pr.get("base") or {}).get("ref") or "",
+                                      prev, c) if prev else "is not a verified Dependabot commit")
+            if why:
+                return f"commit {short} {why}"
+        prev = c.get("sha") or ""
     return None
 
 
@@ -1688,8 +1715,12 @@ def _pin_bump_verdict(fetch, repo, num, others_allowed=False):
         if not (_SHA_RE.fullmatch(head) and _SHA_RE.fullmatch(base)):
             return "no base or head commit reported", ""
         cmp = fetch(f"repos/{repo}/compare/{base}...{head}")
-        why = (_commits_reason(pr, cmp, repo)
-               or _pin_bump_reason(cmp.get("files"), others_allowed))
+        why = _commits_reason(pr, cmp, repo, fetch)
+        if not why:
+            # A base merge is trusted for its content, not its author: with one present,
+            # every changed file must be a pin move, so nothing can ride in on the merge.
+            merged_base = not all(_is_dependabot_commit(c) for c in cmp["commits"])
+            why = _pin_bump_reason(cmp.get("files"), others_allowed and not merged_base)
         if why:
             return why, head
         moves = _pin_moves(cmp["files"])
@@ -1746,8 +1777,41 @@ def total_skip_warning(dep: dict) -> str:
             "reusable's documented set caps this job's token silently.")
 
 
-def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict:
-    """Approve and enable auto-merge for eligible Dependabot PRs."""
+def _merge_state(repo: str, number: int) -> str:
+    """The PR's mergeStateStatus. GitHub computes it lazily and answers UNKNOWN just
+    after the base moves, which is when the push-triggered run asks, so wait briefly."""
+    state = "UNKNOWN"
+    for attempt in range(5):
+        if attempt:
+            time.sleep(3)
+        rc, raw, _ = _gh_capture("pr", "view", str(number), "--repo", repo,
+                                 "--json", "mergeStateStatus", "--jq", ".mergeStateStatus")
+        state = raw.strip() if rc == 0 and raw.strip() else "UNKNOWN"
+        if state != "UNKNOWN":
+            break
+    return state
+
+
+def _update_branch(repo: str, number: int, head_sha: str, env: dict) -> bool:
+    """Press "Update branch", bound to the head that was judged. As the App: a push by
+    GITHUB_TOKEN starts no CI, so the required checks would never report."""
+    try:
+        _gh("api", "-X", "PUT", f"repos/{repo}/pulls/{number}/update-branch",
+            "-f", f"expected_head_sha={head_sha}", env=env)
+    except subprocess.CalledProcessError as exc:
+        print(f"    → update-branch failed: {exc.stderr.strip()[:120]}", file=sys.stderr)
+        return False
+    print("    → behind its base: branch updated; auto-merge waits for the new checks")
+    return True
+
+
+def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool,
+                          update_behind: bool = False) -> dict:
+    """Approve and enable auto-merge for eligible Dependabot PRs.
+
+    `update_behind` also updates the branch of ONE armed PR that is behind a strict
+    base. One per run: the first merge puts every other PR behind again, so updating
+    them all would only burn CI."""
     prs = _gh_json(
         "pr", "list",
         "--repo", repo,
@@ -1759,7 +1823,7 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
 
     approved = skipped_major = errors = already_approved = 0
     skipped_unreadable = skipped_workflow_files = skipped_failing_checks = 0
-    skipped_pending_checks = 0
+    skipped_pending_checks = automerge_refused = updated = 0
 
     # The approve must run as a distinct identity — the Actions GITHUB_TOKEN is
     # forbidden from approving PRs. None when no approver App is wired (approve
@@ -1852,9 +1916,14 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
             _gh("pr", "merge", str(number), "--repo", repo, "--auto", "--squash", *pin,
                 env=approve_env)
             print("    → auto-merge enabled")
+            if (update_behind and approve_env is not None and not updated
+                    and _merge_state(repo, number) == "BEHIND"
+                    and _update_branch(repo, number, head_sha, approve_env)):
+                updated += 1
         except subprocess.CalledProcessError as exc:
             print(f"    → auto-merge unavailable ({exc.stderr.strip()[:60]}); "
                   f"PR approved — merge manually", file=sys.stderr)
+            automerge_refused += 1
         approved += 1
 
     return {
@@ -1865,6 +1934,8 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool) -> dict
         "skipped_workflow_files": skipped_workflow_files,
         "skipped_failing_checks": skipped_failing_checks,
         "skipped_pending_checks": skipped_pending_checks,
+        "automerge_refused": automerge_refused,  # approved, but the merge was not armed
+        "updated": updated,
         "errors": errors,
     }
 
@@ -2323,7 +2394,8 @@ def main() -> None:
 
     if args.merge_dependabot:
         print("── Dependabot PRs ────────────────────────────────────────────────────")
-        dep = triage_dependabot_prs(args.repo, args.run_url, args.dry_run)
+        dep = triage_dependabot_prs(args.repo, args.run_url, args.dry_run,
+                                    args.dependabot_only)
         summary["dependabot"] = dep
         print(
             f"  approved={dep['approved']} | "
@@ -2333,6 +2405,8 @@ def main() -> None:
             f"skipped_workflow_files={dep['skipped_workflow_files']} | "
             f"skipped_failing_checks={dep['skipped_failing_checks']} | "
             f"skipped_pending_checks={dep['skipped_pending_checks']} | "
+            f"automerge_refused={dep['automerge_refused']} | "
+            f"updated={dep['updated']} | "
             f"errors={dep['errors']}"
         )
         warning = total_skip_warning(dep)

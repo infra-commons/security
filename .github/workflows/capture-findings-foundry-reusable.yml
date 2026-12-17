@@ -111,6 +111,11 @@ on:
         type: string
         required: false
         default: "artifact"
+      foundry_account:
+        description: "Whose Azure AI Foundry account to use: rolliq or cashbucket. Any other name fails the run."
+        required: false
+        default: rolliq
+        type: string
       azure_client_id:
         description: "Entra ID app registration client ID (UUID) for GitHub OIDC login to Azure AI Foundry."
         type: string
@@ -120,7 +125,7 @@ on:
         type: string
         required: true
       azure_subscription_id:
-        description: "Azure subscription UUID holding rolliq-foundry-claude."
+        description: "Azure subscription UUID holding the chosen Foundry account."
         type: string
         required: true
     secrets:
@@ -215,6 +220,18 @@ jobs:
       # SHA-pinned (infra-commons/meta#1779): a capture.py fix ships by bumping this SHA in a
       # PR, and the release refuses this family until it is bumped, so #20/#21's silent
       # stale-inner-pin cannot recur. See README "Reusables' internal composite pins".
+      - name: Choose the Foundry account
+        id: foundry
+        env:
+          ACCOUNT: ${{ inputs.foundry_account }}
+        run: |
+          # A fixed list, not a caller-supplied address. Unknown names stop here.
+          case "$ACCOUNT" in
+            rolliq|cashbucket) ;;
+            *) echo "::error::foundry_account must be rolliq or cashbucket, got '$ACCOUNT'"; exit 1 ;;
+          esac
+          echo "base_url=https://${ACCOUNT}-foundry-claude.services.ai.azure.com/anthropic" >> "$GITHUB_OUTPUT"
+
       - name: Azure login (OIDC)
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
         with:
@@ -233,7 +250,7 @@ jobs:
       - uses: infra-commons/security/.github/actions/capture-findings@120f6a6fd5363bfe5a3041abb65fe5d2f87bf6ff # main@120f6a6 (security#239)
         with:
           api-key: ${{ steps.foundry_token.outputs.token }}
-          anthropic-base-url: https://rolliq-foundry-claude.services.ai.azure.com/anthropic
+          anthropic-base-url: ${{ steps.foundry.outputs.base_url }}
           github-token: ${{ github.token }}
           repo: ${{ github.repository }}
           before-sha: ${{ github.event.before }}
