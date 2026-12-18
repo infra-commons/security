@@ -260,3 +260,134 @@ def test_category_is_unknown_for_ingested_findings():
     """A PR-time bullet carries no category; is_suppressed() depends on this value."""
     result = capture.parse_review_comment(_body(_FULL_SECTIONS), "Claude")
     assert {f["category"] for f in result["findings"]} == {"unknown"}
+
+
+# ── Reviewer shapes seen in the field (bold lead-in, nested detail) ────────────────
+#
+# A reviewer bolded the whole lead-in of every bullet and broke each finding's detail
+# into indented sub-bullets. The bold form matched neither bullet pattern, so a whole
+# comment's findings were dropped. The sub-bullets were each counted as an unreadable
+# finding of their own, so the count overstated the loss about threefold while the
+# parent's detail was lost even where the parent itself parsed. Synthetic text below.
+
+def test_bold_wrapped_bracket_bullet_is_read():
+    sections = (
+        "### MEDIUM — fix within 90 days\n\n"
+        "- **[src/app.py:12] Session cookie lacks the Secure flag.** It is set on every "
+        "response.\n\n"
+        "### LOW — best-practice improvements\n\n"
+        "- **[src/util.py, `parse_header`] Header parsing is case-sensitive.** Minor.\n\n"
+        "### Summary\nFine.\n"
+    )
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["unparsed"] == 0
+    assert [(f["severity"], f["location"]) for f in result["findings"]] == [
+        ("MEDIUM", "src/app.py:12"), ("LOW", "src/util.py, &#96;parse_header&#96;")]
+    title = result["findings"][0]["title"]
+    assert title.startswith("Session cookie lacks the Secure flag")
+    assert "**" not in title and "*" not in result["findings"][0]["description"]
+
+
+def test_multi_location_bracket_is_kept_whole():
+    sections = (
+        "### MEDIUM — fix within 90 days\n"
+        "- **[.github/workflows/deploy-a.yml, deploy-b.yml, token step] One identity "
+        "serves both environments.**\n\n"
+        "### Summary\nFine.\n"
+    )
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["unparsed"] == 0
+    assert result["findings"][0]["location"] == (
+        ".github/workflows/deploy-a.yml, deploy-b.yml, token step")
+
+
+def test_sub_bullets_extend_a_parsed_parent():
+    sections = (
+        "### MEDIUM — fix within 90 days\n"
+        "- **[src/app.py:12] Token audience is shared across the org.**\n"
+        "  - Every workflow can request the same audience.\n"
+        "  - Fix: bind the trust to an exact subject.\n"
+        "    - Or give each environment its own identity.\n\n"
+        "### Summary\nFine.\n"
+    )
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["unparsed"] == 0
+    assert len(result["findings"]) == 1
+    desc = result["findings"][0]["description"]
+    assert "same audience" in desc and "exact subject" in desc and "own identity" in desc
+
+
+def test_sub_bullets_of_an_unreadable_parent_are_not_counted_again():
+    sections = (
+        "### MEDIUM — fix within 90 days\n"
+        "- a finding with no location in any form we can read\n"
+        "  - detail one\n"
+        "  - detail two\n"
+        "  - detail three\n"
+        "- [src/app.py:4] A readable one.\n\n"
+        "### Summary\nFine.\n"
+    )
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["unparsed"] == 1
+    assert result["unparsed_blocking"] == 0
+    assert [f["location"] for f in result["findings"]] == ["src/app.py:4"]
+    assert "detail" not in result["findings"][0]["description"]
+
+
+def test_the_field_failure_shape_reads_every_finding():
+    """One MEDIUM and six LOW bold-lead bullets carrying 16 sub-bullets between them:
+    the shape that was logged as 23 unreadable bullets and filed nothing."""
+    subs = [5, 0, 3, 3, 0, 0, 5]
+    def bullet(i, n):
+        lead = f"- **[src/mod{i}.ts, handler {i}] Issue number {i} is described here.**"
+        return lead + "".join(f"\n  - Detail {i}.{j}." for j in range(n))
+    medium = bullet(0, subs[0])
+    low = "\n\n".join(bullet(i, n) for i, n in enumerate(subs) if i)
+    sections = (
+        "### CRITICAL — exploit-ready, must fix before merge\nNone\n\n"
+        "### HIGH — serious, must fix before production\nNone\n\n"
+        f"### MEDIUM — fix within 90 days\n\n{medium}\n\n"
+        f"### LOW — best-practice improvements\n\n{low}\n\n"
+        "### Summary\nOverall risk is low.\n"
+    )
+    assert sum(subs) == 16
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["unparsed"] == 0
+    assert [f["severity"] for f in result["findings"]] == ["MEDIUM"] + ["LOW"] * 6
+    assert "Detail 0.4" in result["findings"][0]["description"]
+
+
+def test_bold_none_placeholder_is_still_skipped():
+    sections = (
+        "### HIGH — serious\n"
+        "- **[n/a]** None.\n\n"
+        "### Summary\nFine.\n"
+    )
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["findings"] == [] and result["unparsed"] == 0
+
+
+def test_struck_parent_takes_its_sub_bullets_with_it():
+    sections = (
+        "### MEDIUM — fix within 90 days\n"
+        "- ~~**[src/app.py:4] Withheld at PR time.**~~\n"
+        "  - its detail\n\n"
+        "### Summary\nFine.\n"
+    )
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["findings"] == [] and result["unparsed"] == 0
+
+
+def test_unreadable_critical_or_high_is_counted_as_blocking():
+    sections = (
+        "### CRITICAL — exploit-ready\n"
+        "- an unreadable critical with no location\n\n"
+        "### HIGH — serious\n"
+        "- an unreadable high with no location\n\n"
+        "### LOW — best-practice\n"
+        "- an unreadable low with no location\n\n"
+        "### Summary\nFine.\n"
+    )
+    result = capture.parse_review_comment(_body(sections, suppressed=False), "Claude")
+    assert result["unparsed"] == 3
+    assert result["unparsed_blocking"] == 2

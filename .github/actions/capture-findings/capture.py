@@ -1049,7 +1049,10 @@ _SECTION_RE = re.compile(r'(?mi)^###\s+(CRITICAL|HIGH|MEDIUM|LOW)\b[^\n]*$')
 _ANY_SECTION_RE = re.compile(r'(?m)^###\s')
 _SUPPRESSED_CUT_RE = re.compile(r'\n---\s*\n<details>', re.IGNORECASE)
 _SKIPPED_RE = re.compile(r'(?mi)^##\s+Adversarial AI Security Review\b.*\(skipped:')
-_BULLET_STRICT_RE = re.compile(r'^-\s+\[([^\]]{1,200})\]\s*(.+)$')
+# Emphasis around the bracket is tolerated: reviewers have been seen bolding the whole
+# lead-in, "- **[src/app.py:12] Title.** Detail", which read as unreadable and dropped
+# every finding in the comment.
+_BULLET_STRICT_RE = re.compile(r'^-\s+[*_]{0,3}\[([^\]]{1,200})\][*_]{0,3}\s*(.+)$')
 # Recovery form for a reviewer that dropped the [file:line] brackets but still named
 # a file first, e.g. "- **src/app.py:12** — description".
 _BULLET_RELAXED_RE = re.compile(
@@ -1058,6 +1061,8 @@ _BULLET_RELAXED_RE = re.compile(
 # The same "None" test adversarial-review.py already applies to its own sections.
 _NONE_RE = re.compile(r'^[Nn]one[.!?\s]*$')
 # The literal placeholder the system prompt puts under an empty section.
+# An indented list item: a sub-bullet of the finding above it, not a finding of its own.
+_SUB_BULLET_RE = re.compile(r'^\s+[-*]\s+(.+)$')
 _PLACEHOLDER_RE = re.compile(r'^[_*]*\(?\s*or\s+["“]?none["”]?\s*\)?[_*]*[.!?\s]*$', re.IGNORECASE)
 _COMMIT_LINE_RE = re.compile(r'(?m)^>\s*Commit:\s*`([0-9a-fA-F]{8,40})`')
 _MERGE_SUBJECT_RE = re.compile(r'^Merge pull request #(\d+) from \S')
@@ -1100,6 +1105,12 @@ def new_receipt() -> dict:
         # an unescaped pipe table. Detail goes to the notes, which main() renders first.
         "pr_access": "—",
         "ingested": 0,
+        # PR-time bullets the parser could not read. Not filed, but never "nothing":
+        # a run that dropped one must not look like a clean run (see digest.json too).
+        "unreadable": 0,
+        # The CRITICAL/HIGH share of `unreadable`. Recorded and warned on, not yet acted
+        # on: turning it into exit 1 would change every caller's run outcome on merge.
+        "unreadable_blocking": 0,
         "suppressed": 0,
         "filed": 0,
         "digested": 0,
@@ -1117,6 +1128,8 @@ _RECEIPT_ROWS = (
     ("pr_method", "PR resolution"),
     ("pr_access", "PR read access"),
     ("ingested", "Findings ingested"),
+    ("unreadable", "PR-time bullets unreadable (not filed)"),
+    ("unreadable_blocking", "…of which CRITICAL/HIGH"),
     ("suppressed", "Suppressed"),
     ("filed", "Issues filed"),
     ("digested", "Digested"),
@@ -1394,16 +1407,26 @@ def _bullet_title(description: str) -> str:
 
 
 def _parse_section_bullets(chunk: str, severity: str) -> tuple[list[dict], int]:
-    """Findings in one severity section, plus a count of bullets we could not read."""
+    """Findings in one severity section, plus a count of bullets we could not read.
+
+    Only top-level bullets are findings. An indented bullet under one is that finding's
+    detail: it extends a parsed parent's description, and under a parent that was
+    unreadable, struck through or a "None" placeholder it is not counted again — the
+    parent already was. Counting each sub-bullet as its own unreadable finding both lost
+    the detail and overstated the loss several times over.
+    """
     findings: list[dict] = []
     unparsed = 0
     current: dict | None = None
+    parent_seen = False
 
     def flush() -> None:
         nonlocal current
         if current is None:
             return
-        raw_desc = current.pop("_raw_desc")
+        # Emphasis markers carry no meaning in an issue title and survive sanitize() as
+        # literal asterisks. "__" is left alone: it is part of identifiers like __init__.
+        raw_desc = current.pop("_raw_desc").replace("**", "").strip()
         # sanitize() AFTER truncation, never before: its escaping (`[` -> `\[`,
         # backtick -> entity) would otherwise consume the character budget and cut
         # the visible text short.
@@ -1415,6 +1438,11 @@ def _parse_section_bullets(chunk: str, severity: str) -> tuple[list[dict], int]:
     for raw_line in chunk.splitlines():
         line = raw_line.strip()
         if not line:
+            continue
+        sub = _SUB_BULLET_RE.match(raw_line)
+        if sub and parent_seen:
+            if current is not None:
+                current["_raw_desc"] = f"{current['_raw_desc']}; {sub.group(1).strip()}"[:1200]
             continue
         # Headings, blockquotes (the "> Commit:" preamble) and table rows are never
         # findings, and they terminate any bullet still being accumulated.
@@ -1429,12 +1457,13 @@ def _parse_section_bullets(chunk: str, severity: str) -> tuple[list[dict], int]:
                 current["_raw_desc"] = f"{current['_raw_desc']} {line}"[:1200]
             continue
         flush()
+        parent_seen = True
         content = line[2:].strip()
         # A struck-through entry is a suppressed finding that escaped the block cut in
         # parse_review_comment; re-filing it would undo a decision taken at PR time.
         if "~~" in content:
             continue
-        probe = re.sub(r'^\[[^\]]*\]\s*', '', content).strip(" _*()\"").strip()
+        probe = re.sub(r'^[*_]*\[[^\]]*\][*_]*\s*', '', content).strip(" _*()\"").strip()
         if probe.lower().startswith("or "):
             probe = probe[3:].strip().strip('"')
         if not probe or _NONE_RE.match(probe):
@@ -1458,7 +1487,9 @@ def _parse_section_bullets(chunk: str, severity: str) -> tuple[list[dict], int]:
 def parse_review_comment(body: str, source: str) -> dict:
     """Turn one reviewer's PR comment into finding dicts. Pure — no I/O.
 
-    Returns {"source", "status", "findings", "unparsed", "head_sha"}, where status is
+    Returns {"source", "status", "findings", "unparsed", "unparsed_blocking", "head_sha"},
+    where `unparsed_blocking` is the part of `unparsed` that sat under CRITICAL or HIGH,
+    and status is
       "parsed"        the mandated format was found and read
       "skipped-infra" the reviewer reported it could not run at all
       "drift"         the marker is present but the mandated format is not
@@ -1472,7 +1503,7 @@ def parse_review_comment(body: str, source: str) -> dict:
     """
     result: dict = {
         "source": source, "status": "parsed",
-        "findings": [], "unparsed": 0, "head_sha": "",
+        "findings": [], "unparsed": 0, "unparsed_blocking": 0, "head_sha": "",
     }
 
     commit_match = _COMMIT_LINE_RE.search(body)
@@ -1509,9 +1540,12 @@ def parse_review_comment(body: str, source: str) -> dict:
     for section in _SECTION_RE.finditer(region):
         nxt = _ANY_SECTION_RE.search(region, section.end())
         chunk = region[section.end():nxt.start() if nxt else len(region)]
-        found, unparsed = _parse_section_bullets(chunk, section.group(1).upper())
+        severity = section.group(1).upper()
+        found, unparsed = _parse_section_bullets(chunk, severity)
         result["findings"].extend(found)
         result["unparsed"] += unparsed
+        if severity in ("CRITICAL", "HIGH"):
+            result["unparsed_blocking"] += unparsed
     return result
 
 
@@ -1640,6 +1674,18 @@ def ingest_pr_review_findings(
                     "drifted and its findings were NOT ingested"
                 )
                 continue
+            if receipt is not None:
+                receipt["unreadable"] = receipt.get("unreadable", 0) + parsed["unparsed"]
+                receipt["unreadable_blocking"] = (
+                    receipt.get("unreadable_blocking", 0) + parsed["unparsed_blocking"]
+                )
+            if parsed["unparsed_blocking"]:
+                print(
+                    f"WARNING: {parsed['unparsed_blocking']} unreadable CRITICAL/HIGH "
+                    f"bullet(s) in {source}'s comment on #{number} — not filed; read the "
+                    "PR comment by hand",
+                    file=sys.stderr,
+                )
             if parsed["unparsed"]:
                 notes.append(
                     f"{parsed['unparsed']} unreadable bullet(s) in {source}'s comment on "
@@ -2003,18 +2049,23 @@ def digest_mode(raw: str) -> str:
 
 
 def write_digest_artifact(findings: list[dict], repo: str, sha: str, run_url: str,
-                          open_issues: dict[str, dict]) -> int:
+                          open_issues: dict[str, dict], unreadable: int = 0) -> int:
     """Write the MEDIUM/LOW findings for the composite's upload step. Returns rows written.
 
     A row already listed in a still-open legacy digest issue is skipped, so a repo moving
     off the issue mode does not report its backlog again. Nothing is written for zero rows.
     The composite's upload step is keyed on the `digest_path` output, so a clean run
     uploads nothing.
+
+    `unreadable` counts PR-time bullets the parser could not read. It is written into the
+    artefact, and forces one to be written even with zero rows: the daily review reads
+    only this file, and a run that dropped findings must not look the same to it as a
+    run that had none.
     """
     legacy = existing_digest_keys((open_issues.get(DIGEST_TITLE) or {}).get("body") or "")
     rows = [{"severity": f["severity"], "location": f["location"], "title": f["title"]}
             for f in findings if (f["severity"], f["location"]) not in legacy]
-    if not rows:
+    if not rows and not unreadable:
         print("  No new MEDIUM/LOW findings for the digest artefact.")
         return 0
     out_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "security-digest"
@@ -2023,11 +2074,15 @@ def write_digest_artifact(findings: list[dict], repo: str, sha: str, run_url: st
         "schema": 1, "repo": repo, "sha": sha, "run_url": run_url,
         "captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "findings": rows,
+        "unreadable": unreadable,
     }, indent=2), encoding="utf-8")
     output = os.environ.get("GITHUB_OUTPUT", "")
     if output:
         with open(output, "a", encoding="utf-8") as fh:
             fh.write(f"digest_path={out_dir}\n")
+    if not rows:
+        print(f"  Wrote an empty digest artefact carrying {unreadable} unreadable bullet(s)")
+        return 0
     _step_summary("### MEDIUM/LOW findings (rolled into the daily monitor review)\n\n"
                   "| Severity | Location |\n| --- | --- |\n"
                   + "\n".join(f"| {r['severity']} | `{r['location']}` |" for r in rows) + "\n")
@@ -2241,6 +2296,10 @@ def main() -> None:
 
     if not kept:
         print("No findings to capture after suppressions.")
+        if mode != "issue" and receipt.get("unreadable"):
+            # Nothing to file, but bullets went unread: the daily review must still see it.
+            write_digest_artifact([], repo, after, run_url, {},
+                                  unreadable=receipt["unreadable"])
         # Not a bare return: if the post-merge pass never ran, "nothing to file" is
         # not the same as "nothing to find", and the run must still go red.
         _exit_with(0, 0, model_error, receipt)
@@ -2326,7 +2385,8 @@ def main() -> None:
         )
     else:
         digest_issues = 0
-        digest_rows = write_digest_artifact(digest_findings, repo, after, run_url, open_issues)
+        digest_rows = write_digest_artifact(digest_findings, repo, after, run_url, open_issues,
+                                            unreadable=receipt.get("unreadable", 0))
 
     criticals_total = criticals_new + criticals_already_tracked
     print(
