@@ -10,8 +10,9 @@ name: Security — Tier B (reusable)
 #
 # infra-commons/security#103: Semgrep blocks on new findings only — via `--baseline-commit` against
 # the PR's merge base (pull_request) or the ref's previous tip (push) — never on a repo's
-# pre-existing backlog. A push whose previous commit doesn't exist (new branch, some force-pushes)
-# has no baseline to diff against and falls back to report-only, same as schedule/workflow_dispatch,
+# pre-existing backlog. A push whose previous tip is not an ancestor of HEAD (new branch, or a
+# force-push that rewrote history) has no baseline to diff against and falls back to report-only,
+# with a notice saying why, same as schedule/workflow_dispatch,
 # rather than blocking on the entire existing tree at once. See
 # reviews/2026-08-15-tier-b-semgrep-blast-radius-103.md for why this shape was chosen: the 3 Tier B
 # callers carrying pre-existing findings are all pinned away from this file already (ancient SHA /
@@ -106,15 +107,24 @@ jobs:
           fetch-depth: 0
 
       - name: Semgrep scan
+        # Every event/input value reaches the script through env, never through
+        # `${{ }}` spliced into `run:` — the shell sees data, not script text.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          SEMGREP_CONFIG: ${{ inputs.semgrep_config }}
         run: |
           pip install semgrep==1.163.0
           # Build --config flags from space-separated input. Array, not a joined
           # string (shellcheck SC2086) — each --config/value pair is its own
           # element, so an empty CONFIG_FLAGS expands to zero arguments and a
           # populated one expands to exactly the same argv the old unquoted
-          # `$CONFIG_FLAGS` produced, without relying on word-splitting.
+          # `$CONFIG_FLAGS` produced. The input is space-separated by contract,
+          # so the word-splitting of the unquoted expansion below is intended.
           CONFIG_FLAGS=()
-          for cfg in ${{ inputs.semgrep_config }}; do
+          # shellcheck disable=SC2086
+          for cfg in $SEMGREP_CONFIG; do
             CONFIG_FLAGS+=(--config "$cfg")
           done
 
@@ -124,20 +134,29 @@ jobs:
           # left empty means "no diff target," which falls through to the
           # original report-only behavior below.
           BASELINE=""
-          case "${{ github.event_name }}" in
+          case "$EVENT_NAME" in
             pull_request)
               # Semgrep computes the merge base of HEAD and the ref we pass
               # internally, so passing the base tip is correct "against the
               # merge base" usage, not a diff against a possibly-stale tip.
-              BASELINE="${{ github.event.pull_request.base.sha }}"
+              BASELINE="$PR_BASE_SHA"
               ;;
             push)
-              # github.event.before is all-zeros when there's no prior commit
-              # to diff against (new branch, first push, some force-pushes).
-              # Leave BASELINE empty in that case rather than diffing against
-              # a commit that doesn't exist.
-              if [[ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
-                BASELINE="${{ github.event.before }}"
+              # The push's previous tip is a usable baseline only when it is an
+              # ancestor of HEAD: semgrep refuses (exit 2, "the baseline commit
+              # is not a parent of the current commit") otherwise. It isn't one
+              # after a force-push that rewrote history (rebase, amend), and it
+              # may not be in the checkout at all. It is all-zeros when there is
+              # no previous tip (new branch, first push). Every one of those
+              # cases has no diff target and falls back to report-only.
+              if [[ -z "$PUSH_BEFORE" || "$PUSH_BEFORE" =~ ^0+$ ]]; then
+                echo "::notice title=Semgrep report-only::This push has no previous tip (new branch or first push), so there is no baseline to diff against. Running report-only."
+              elif [[ ! "$PUSH_BEFORE" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+                echo "::notice title=Semgrep report-only::The push's previous tip is not a commit SHA, so there is no baseline to diff against. Running report-only."
+              elif git merge-base --is-ancestor "$PUSH_BEFORE" HEAD 2>/dev/null; then
+                BASELINE="$PUSH_BEFORE"
+              else
+                echo "::notice title=Semgrep report-only::The push's previous tip ${PUSH_BEFORE:0:12} is not an ancestor of HEAD (history rewritten by a force-push or rebase) or is not in the checkout, so there is no baseline to diff against. Running report-only."
               fi
               ;;
             # schedule / workflow_dispatch: not tied to a ref move, so there's
