@@ -38,6 +38,11 @@ on:
         type: boolean
         required: false
         default: false
+      foundry-account:
+        description: "Whose Azure AI Foundry account to use: rolliq or cashbucket. Any other name fails the run before sign-in."
+        type: string
+        required: false
+        default: rolliq
       azure-client-id:
         description: "Entra ID app registration client ID (UUID) with Federated Identity Credential for the calling repo and Cognitive Services User / Cognitive Services OpenAI User on Foundry."
         type: string
@@ -76,6 +81,17 @@ jobs:
       has_critical: ${{ steps.review.outputs.has_critical }}
       outcome: ${{ steps.review.outputs.outcome }}
     steps:
+      - name: Choose the Foundry account
+        id: foundry
+        env:
+          ACCOUNT: ${{ inputs.foundry-account }}
+        run: |
+          # A fixed list, not a caller-supplied address. Unknown names stop here, before sign-in.
+          case "$ACCOUNT" in
+            rolliq|cashbucket) echo "account=$ACCOUNT" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::foundry-account must be rolliq or cashbucket"; exit 1 ;;
+          esac
+
       - name: Azure login (OIDC)
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
         with:
@@ -92,9 +108,10 @@ jobs:
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@b9668606c7272439925f4c6241521768980dfb0a # main@1eb7183 (security#243)
+        uses: infra-commons/security/.github/actions/adversarial-review@c22b5c67c8239f3d807974b656bba9a0b4492be0 # main@c22b5c6 (security#260)
         with:
           provider: foundry_claude
+          foundry-account: ${{ steps.foundry.outputs.account }}
           api-key: ${{ steps.foundry_token.outputs.token }}
           github-token: ${{ github.token }}
           pr-number: ${{ github.event.pull_request.number }}
@@ -120,6 +137,17 @@ jobs:
       has_critical: ${{ steps.review.outputs.has_critical }}
       outcome: ${{ steps.review.outputs.outcome }}
     steps:
+      - name: Choose the Foundry account
+        id: foundry
+        env:
+          ACCOUNT: ${{ inputs.foundry-account }}
+        run: |
+          # A fixed list, not a caller-supplied address. Unknown names stop here, before sign-in.
+          case "$ACCOUNT" in
+            rolliq|cashbucket) echo "account=$ACCOUNT" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::foundry-account must be rolliq or cashbucket"; exit 1 ;;
+          esac
+
       - name: Azure login (OIDC)
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
         with:
@@ -136,9 +164,10 @@ jobs:
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@b9668606c7272439925f4c6241521768980dfb0a # main@1eb7183 (security#243)
+        uses: infra-commons/security/.github/actions/adversarial-review@c22b5c67c8239f3d807974b656bba9a0b4492be0 # main@c22b5c6 (security#260)
         with:
           provider: foundry_openai
+          foundry-account: ${{ steps.foundry.outputs.account }}
           api-key: ${{ steps.foundry_token.outputs.token }}
           github-token: ${{ github.token }}
           pr-number: ${{ github.event.pull_request.number }}
