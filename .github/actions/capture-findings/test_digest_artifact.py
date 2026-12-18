@@ -110,3 +110,53 @@ def test_rows_already_in_an_open_legacy_digest_are_not_reported_again(run):
     _, _, digest = run([_f("LOW", "b.py:2"), _f("MEDIUM", "b.py:2")], open_issues=open_issues)
     assert [(r["severity"], r["location"]) for r in json.loads(digest.read_text())["findings"]] \
         == [("MEDIUM", "b.py:2")]
+
+
+# ── Unreadable PR-time bullets reach the daily review ─────────────────────────────
+#
+# The daily review reads only digest.json. A run whose PR-time bullets could not be read
+# must leave a file saying so, even with no rows: otherwise it looks like a clean run.
+
+def _with_unreadable(monkeypatch, total, blocking):
+    monkeypatch.setenv("INGEST_PR_REVIEWS", "true")
+
+    def fake_ingest(repo, before, after, tokens, receipt=None):
+        receipt["unreadable"] = total
+        receipt["unreadable_blocking"] = blocking
+        return [], [f"{total} unreadable bullet(s) in Claude's comment on #1 — not filed"]
+
+    monkeypatch.setattr(capture, "ingest_pr_review_findings", fake_ingest)
+
+
+def test_unreadable_count_is_written_with_the_rows(run, monkeypatch):
+    _with_unreadable(monkeypatch, 2, 0)
+    _, _, digest = run([_f("MEDIUM", "a.py:1")])
+    doc = json.loads(digest.read_text())
+    assert doc["unreadable"] == 2 and len(doc["findings"]) == 1
+
+
+def test_unreadable_alone_still_writes_the_artefact(run, monkeypatch):
+    _with_unreadable(monkeypatch, 3, 0)
+    _, output, digest = run([])
+    assert output.strip() == f"digest_path={digest.parent}"
+    doc = json.loads(digest.read_text())
+    assert doc["unreadable"] == 3 and doc["findings"] == []
+
+
+def test_a_clean_run_records_zero_unreadable(run):
+    _, _, digest = run([_f("LOW", "b.py:2")])
+    assert json.loads(digest.read_text())["unreadable"] == 0
+
+
+def test_unreadable_is_a_receipt_row(run, monkeypatch, tmp_path):
+    _with_unreadable(monkeypatch, 4, 1)
+    run([])
+    summary = (tmp_path / "summary.md").read_text()
+    assert "| PR-time bullets unreadable (not filed) | 4 |" in summary
+    assert "| …of which CRITICAL/HIGH | 1 |" in summary
+
+
+def test_blocking_unreadable_is_recorded_but_does_not_fail_the_run(run, monkeypatch):
+    """Going red on it changes every caller's outcome on merge: an operator decision."""
+    _with_unreadable(monkeypatch, 1, 1)
+    run([])  # no SystemExit
