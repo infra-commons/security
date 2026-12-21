@@ -54,8 +54,9 @@ PROVIDERS = {
     "anthropic": {
         # MID tier, the default for gates (infra-commons/meta model-registry.yaml
         # `tier_equivalence:`). Lateral bump off claude-sonnet-5 (meta#1664), which the
-        # provider's current catalog lists as superseded by claude-sonnet-5-5.
-        "model": "claude-sonnet-5-5",
+        # provider's current catalog lists as superseded by claude-sonnet-5-5; lateral bump
+        # again to claude-sonnet-5-6 on 2026-12-21 (same tier, same price).
+        "model": "claude-sonnet-5-6",
         "label": "Claude",
         "marker": "<!-- adversarial-review-bot -->",
         # The primary reviewer blocks on a CRITICAL finding anywhere in the diff.
