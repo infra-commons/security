@@ -1343,26 +1343,106 @@ def render_inert_suppression_notice(inert: list[tuple[str, str]]) -> str:
 REQUIRED_HEADINGS = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "Summary")
 _REQUIRED_HEADING_RE = re.compile(
     r"^###[ \t]+(CRITICAL|HIGH|MEDIUM|LOW|Summary)\b",
-    re.IGNORECASE | re.MULTILINE,
+    re.IGNORECASE,
 )
+_OTHER_HEADING_RE = re.compile(r"^#{1,3}[ \t]+")
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_WORKFLOW_FOOTER_RE = re.compile(
+    r"\n---\n\*Posted by the adversarial-review reusable workflow\*\s*$"
+)
+_SUPPRESSED_BLOCK_RE = re.compile(
+    r"\n---\n<details>\n<summary>Suppressed findings \(acknowledged false positives\)</summary>.*?</details>\s*$",
+    re.DOTALL,
+)
+_REVIEW_HEADER_RE = re.compile(r"^## Adversarial AI Security Review \(", re.MULTILINE)
+_COMMIT_LINE_RE = re.compile(r"^> Commit:[^\n]*\n", re.MULTILINE)
+
+
+def _parse_required_sections(review: str) -> dict[str, list[str]]:
+    """Parse top-level required `###` sections, ignoring fenced code blocks."""
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    fence_char: str | None = None
+    fence_len = 0
+
+    for line in review.splitlines():
+        if fence_char is not None:
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char = None
+                fence_len = 0
+            elif current is not None:
+                sections[current].append(line)
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker_str, info = fence_match.group(1), fence_match.group(2)
+            # CommonMark: backtick fence info strings cannot contain backticks.
+            if marker_str[0] != "`" or "`" not in info:
+                fence_char = marker_str[0]
+                fence_len = len(marker_str)
+                if current is not None:
+                    sections[current].append(line)
+                continue
+
+        req_match = _REQUIRED_HEADING_RE.match(line)
+        if req_match:
+            current = req_match.group(1).lower()
+            sections.setdefault(current, [])
+            continue
+
+        if _OTHER_HEADING_RE.match(line):
+            current = None
+            continue
+
+        if current is not None:
+            sections[current].append(line)
+
+    return sections
 
 
 def missing_required_headings(review: str) -> list[str]:
     """Return any of the 5 mandated section headings absent from `review`."""
-    present = {m.group(1).lower() for m in _REQUIRED_HEADING_RE.finditer(review)}
-    return [f"### {h}" for h in REQUIRED_HEADINGS if h.lower() not in present]
+    sections = _parse_required_sections(review)
+    return [f"### {h}" for h in REQUIRED_HEADINGS if h.lower() not in sections]
+
+
+def empty_required_sections(
+    review: str, *, allow_empty: frozenset[str] = frozenset()
+) -> list[str]:
+    """Return any present required section with no non-whitespace content."""
+    sections = _parse_required_sections(review)
+    return [
+        f"### {h}"
+        for h in REQUIRED_HEADINGS
+        if h.lower() in sections
+        and h.lower() not in allow_empty
+        and not any(line.strip() for line in sections[h.lower()])
+    ]
+
+
+def _extract_cached_review_body(body: str) -> tuple[str, bool]:
+    """Strip comment wrapper/footer/suppressed details from a cached PR comment."""
+    text = _WORKFLOW_FOOTER_RE.sub("", body)
+    suppressed_match = _SUPPRESSED_BLOCK_RE.search(text)
+    has_suppressed = bool(suppressed_match)
+    if suppressed_match:
+        text = text[:suppressed_match.start()]
+    hdr_match = _REVIEW_HEADER_RE.search(text)
+    if hdr_match:
+        commit_match = _COMMIT_LINE_RE.search(text, hdr_match.end())
+        if commit_match:
+            lines = text[commit_match.end():].splitlines()
+            idx = 0
+            while idx < len(lines) and (not lines[idx].strip() or lines[idx].startswith(">")):
+                idx += 1
+            text = "\n".join(lines[idx:])
+    return text, has_suppressed
 
 
 def has_critical_findings(review: str) -> bool:
-    m = re.search(
-        r"###\s+CRITICAL[^\n]*\n(.*?)(?=\n###|\Z)",
-        review,
-        re.DOTALL | re.IGNORECASE,
-    )
-    if not m:
-        return False
-    section = m.group(1).strip()
-    for line in section.splitlines():
+    sections = _parse_required_sections(review)
+    for line in sections.get("critical", []):
         if _finding_line_content(line.strip()):
             return True
     return False
@@ -1544,7 +1624,14 @@ def find_cached_verdict(comments, marker: str, key: str, secret: str):
             continue
         expected = _cache_mac(secret, key, match.group("critical"))
         if hmac.compare_digest(match.group("mac"), expected):
-            if missing_required_headings(body):
+            review_slice, has_suppressed = _extract_cached_review_body(body)
+            allow_empty = (
+                frozenset({"high", "medium", "low"}) if has_suppressed else frozenset()
+            )
+            if (
+                missing_required_headings(review_slice)
+                or empty_required_sections(review_slice, allow_empty=allow_empty)
+            ):
                 continue
             return match.group("critical") == "true"
     return None
@@ -1847,11 +1934,21 @@ def main() -> None:
         raise
 
     missing_headings = missing_required_headings(review)
-    if missing_headings:
-        missing_display = ", ".join(f"`{h}`" for h in missing_headings)
+    empty_sections = empty_required_sections(review)
+    if missing_headings or empty_sections:
+        reasons = []
+        banner_lines = []
+        if missing_headings:
+            missing_display = ", ".join(f"`{h}`" for h in missing_headings)
+            reasons.append(f"missing required heading(s): {', '.join(missing_headings)}")
+            banner_lines.append(f"> Missing required section heading(s): {missing_display}.\n")
+        if empty_sections:
+            empty_display = ", ".join(f"`{h}`" for h in empty_sections)
+            reasons.append(f"empty required section(s): {', '.join(empty_sections)}")
+            banner_lines.append(f"> Empty required section(s): {empty_display}.\n")
         print(
-            f"ERROR: malformed/incomplete review output — missing required heading(s): "
-            f"{', '.join(missing_headings)}. Failing closed (outcome=degraded).",
+            f"ERROR: malformed/incomplete review output — {'; '.join(reasons)}. "
+            "Failing closed (outcome=degraded).",
             file=sys.stderr,
         )
         # Never claim reviewed/clean when structure is broken; empty has_critical
@@ -1860,8 +1957,8 @@ def main() -> None:
         set_github_output("outcome", "degraded")
         warning_banner = (
             "> ⚠️ **Incomplete/malformed review output — gate failed closed (`outcome=degraded`).**\n"
-            f"> Missing required section heading(s): {missing_display}.\n"
-            "> This review cannot be trusted as clean and was **not cached**. "
+            + "".join(banner_lines)
+            + "> This review cannot be trusted as clean and was **not cached**. "
             "Inspect the raw output below and re-run the workflow.\n\n"
         )
         comment_body = (

@@ -273,3 +273,36 @@ def test_an_unkeyable_run_reviews_and_records_no_entry(repo, monkeypatch, tmp_pa
     called, body = _run_main(monkeypatch, tmp_path, base, head1, [], diff_identity=boom)
     assert called
     assert body is not None and not adv._CACHE_RE.search(body)
+
+
+def test_cached_fenced_headings_and_empty_summary_are_rejected():
+    k = key(*ARGS)
+    hdr = (
+        f"{MARKER}\n{adv.cache_marker(k, False, SECRET)}\n"
+        "## Adversarial AI Security Review (Claude model)\n\n"
+        "> Commit: `deadbeef`\n\n"
+    )
+    footer = "\n\n---\n*Posted by the adversarial-review reusable workflow*"
+    fenced = (
+        f"{hdr}### CRITICAL — exploit-ready\nNone\n"
+        f"```markdown\n### HIGH\nNone\n### MEDIUM\nNone\n### LOW\nNone\n### Summary\nOK\n```{footer}"
+    )
+    empty_summary = (
+        f"{hdr}### CRITICAL\nNone\n### HIGH\nNone\n### MEDIUM\nNone\n### LOW\nNone\n### Summary\n{footer}"
+    )
+    assert adv.find_cached_verdict([bot(fenced)], MARKER, k, SECRET) is None
+    assert adv.find_cached_verdict([bot(empty_summary)], MARKER, k, SECRET) is None
+
+
+def test_cached_review_with_suppressed_emptied_high_is_accepted():
+    k = key(*ARGS)
+    body = (
+        f"{MARKER}\n{adv.cache_marker(k, False, SECRET)}\n"
+        "## Adversarial AI Security Review (Claude model)\n\n"
+        "> Commit: `deadbeef`\n\n"
+        "### CRITICAL\nNone\n### HIGH\n### MEDIUM\nNone\n### LOW\nNone\n### Summary\nOK.\n\n"
+        "---\n<details>\n<summary>Suppressed findings (acknowledged false positives)</summary>\n\n"
+        "- ~~- [a.py:1] fp~~\n  **Suppressed** (`s1`): ok\n\n</details>\n\n"
+        "---\n*Posted by the adversarial-review reusable workflow*"
+    )
+    assert adv.find_cached_verdict([bot(body)], MARKER, k, SECRET) is False

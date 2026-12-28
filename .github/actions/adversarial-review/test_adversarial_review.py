@@ -688,3 +688,39 @@ def test_main_ignores_malformed_cached_review(monkeypatch, tmp_path):
     outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, _VALID_REVIEW, comments=[cached])
     assert called and outputs == {"has_critical": "false", "outcome": "reviewed"}
     assert adv._CACHE_RE.search(body)
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_headings_inside_fenced_code_blocks_are_rejected(monkeypatch, tmp_path, fence):
+    fenced = (
+        "### CRITICAL — exploit-ready\nNone\n"
+        f"{fence}markdown\n"
+        "### HIGH — serious\nNone\n"
+        "### MEDIUM — 90 days\nNone\n"
+        "### LOW — best practice\nNone\n"
+        "### Summary\nClean.\n"
+        f"{fence}\n"
+    )
+    assert adv.missing_required_headings(fenced) == [
+        "### HIGH", "### MEDIUM", "### LOW", "### Summary",
+    ]
+    assert adv.has_critical_findings(
+        f"{fence}\n### CRITICAL\n- [a.py:1] bug\n{fence}\n"
+    ) is False
+    outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, fenced)
+    assert called and outputs == {"has_critical": "", "outcome": "degraded"}
+    assert adv._CACHE_RE.search(body) is None
+    assert "Missing required section heading(s)" in body
+
+
+@pytest.mark.parametrize("empty_review,expected_empty", [
+    (_VALID_REVIEW.replace("### CRITICAL — exploit-ready\nNone\n", "### CRITICAL — exploit-ready\n"), ["### CRITICAL"]),
+    (_VALID_REVIEW.replace("### Summary\nClean.\n", "### Summary\n   \n"), ["### Summary"]),
+])
+def test_empty_required_sections_fail_closed_without_caching(monkeypatch, tmp_path, empty_review, expected_empty):
+    assert adv.missing_required_headings(empty_review) == []
+    assert adv.empty_required_sections(empty_review) == expected_empty
+    outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, empty_review)
+    assert called and outputs == {"has_critical": "", "outcome": "degraded"}
+    assert adv._CACHE_RE.search(body) is None
+    assert "Empty required section(s)" in body and f"`{expected_empty[0]}`" in body
