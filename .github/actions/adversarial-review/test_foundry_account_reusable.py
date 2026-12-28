@@ -51,4 +51,4 @@ def test_choice_reaches_the_review_action(job, tmp_path):
     assert _run(steps[0], "cashbucket", tmp_path) == (0, "account=cashbucket")
     review = next(s for s in steps if s.get("id") == "review")
     assert review["with"]["foundry-account"] == "${{ steps.foundry.outputs.account }}"
-    assert review["uses"].split("@")[1].startswith("c22b5c67")
+    assert review["uses"].split("@")[1].startswith("03c3c4c2")

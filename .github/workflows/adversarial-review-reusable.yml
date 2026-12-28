@@ -169,7 +169,7 @@ jobs:
       outcome: ${{ steps.review.outputs.outcome }}
     steps:
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@b9c2468a47202813b1c7f9aefcef72785087c7f5 # main@b9c2468 (security#262)
+        uses: infra-commons/security/.github/actions/adversarial-review@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#265/#266)
         with:
           provider: anthropic
           api-key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -203,7 +203,7 @@ jobs:
       outcome: ${{ steps.review.outputs.outcome }}
     steps:
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@b9c2468a47202813b1c7f9aefcef72785087c7f5 # main@b9c2468 (security#262)
+        uses: infra-commons/security/.github/actions/adversarial-review@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#265/#266)
         with:
           provider: ${{ inputs.second-opinion-provider }}
           # THE SECOND ARM IS A FULL CONDITION, NOT A BARE FALLBACK, and that is the whole
@@ -334,7 +334,7 @@ jobs:
       # rules). Do not carry this sentence forward unverified — re-derive it per bump.
       - name: Evaluate findings
         id: evaluate
-        uses: infra-commons/security/.github/actions/adversarial-review-gate@b9668606c7272439925f4c6241521768980dfb0a # = main@2f88203 (security#203)
+        uses: infra-commons/security/.github/actions/adversarial-review-gate@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#266)
         with:
           claude-result: ${{ needs.claude.result }}
           claude-has-critical: ${{ needs.claude.outputs.has_critical }}
