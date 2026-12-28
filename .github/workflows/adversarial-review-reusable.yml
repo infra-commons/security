@@ -169,7 +169,7 @@ jobs:
       outcome: ${{ steps.review.outputs.outcome }}
     steps:
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#265/#266)
+        uses: infra-commons/security/.github/actions/adversarial-review@62aeb8f3d92a0bb7766d08126fdef8104d8d7e27 # main@62aeb8f (security#267)
         with:
           provider: anthropic
           api-key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -203,7 +203,7 @@ jobs:
       outcome: ${{ steps.review.outputs.outcome }}
     steps:
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#265/#266)
+        uses: infra-commons/security/.github/actions/adversarial-review@62aeb8f3d92a0bb7766d08126fdef8104d8d7e27 # main@62aeb8f (security#267)
         with:
           provider: ${{ inputs.second-opinion-provider }}
           # THE SECOND ARM IS A FULL CONDITION, NOT A BARE FALLBACK, and that is the whole
