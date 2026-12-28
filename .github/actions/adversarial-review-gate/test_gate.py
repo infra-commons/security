@@ -334,3 +334,50 @@ def test_main_exits_one_when_no_reviewer_completed(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as exc:
         gate.main()
     assert exc.value.code == 1
+
+
+# ── Malformed/incomplete review output (outcome=degraded) fails closed ────────
+
+
+@pytest.mark.parametrize("has_critical", ["", "false"])
+def test_degraded_outcome_blocks_single_provider_repo(has_critical):
+    decision = both(
+        reviewer("claude", has_critical=has_critical, outcome="degraded"),
+        reviewer("openai", **NOT_ASKED),
+    )
+    assert decision.result == gate.BLOCKED and decision.blocks is True
+    assert decision.reason == "malformed-review-output"
+    assert decision.states["claude"] == gate.MALFORMED
+    assert any("::error::" in m and "claude" in m and "malformed/incomplete" in m for m in decision.messages)
+
+
+@pytest.mark.parametrize("other", [dict(), FAILED_OPEN])
+def test_degraded_outcome_blocks_even_when_other_reviewer_finishes(other):
+    decision = both(reviewer("claude", has_critical="", outcome="degraded"), reviewer("openai", **other))
+    assert decision.result == gate.BLOCKED and decision.reason == "malformed-review-output"
+
+
+def test_critical_still_outranks_degraded_outcome():
+    decision = both(
+        reviewer("claude", has_critical="", outcome="degraded"),
+        reviewer("openai", **FOUND_CRITICAL),
+    )
+    assert decision.result == gate.BLOCKED and decision.reason == "critical-findings"
+
+
+def test_main_exits_one_on_degraded_outcome(monkeypatch, tmp_path):
+    output = tmp_path / "out"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    for key in ("RUN_OPENAI", "IS_FORK", "IS_DEPENDABOT", "OPENAI_RESULT", "OPENAI_HAS_CRITICAL", "OPENAI_OUTCOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("CLAUDE_RESULT", "success")
+    monkeypatch.setenv("CLAUDE_HAS_CRITICAL", "")
+    monkeypatch.setenv("CLAUDE_OUTCOME", "degraded")
+
+    with pytest.raises(SystemExit) as exc:
+        gate.main()
+    assert exc.value.code == 1
+    written = output.read_text()
+    assert "result=blocked" in written and "reason=malformed-review-output" in written
+    assert "degraded=false" in written and "unavailable=claude" in written

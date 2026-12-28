@@ -27,6 +27,7 @@ MARKER = "<!-- adversarial-review-bot -->"
 OTHER_MARKER = "<!-- adversarial-review-openai-bot -->"
 SECRET = "sk-test-review-api-key"
 ARGS = ("anthropic", "claude-sonnet-4-6", "system prompt", "diff-id-1", "repo context", "reviewer-src-1")
+_VALID_REVIEW = "### CRITICAL\nNone\n### HIGH\nNone\n### MEDIUM\nNone\n### LOW\nNone\n### Summary\nOK."
 
 
 def key(*args):
@@ -34,7 +35,7 @@ def key(*args):
 
 
 def comment(marker, k, critical=False, extra="", login=None):
-    body = f"{marker}\n{adv.cache_marker(k, critical, SECRET)}\n## Review\n{extra}"
+    body = f"{marker}\n{adv.cache_marker(k, critical, SECRET)}\n## Review\n{_VALID_REVIEW}\n{extra}"
     return bot(body, login=login)
 
 
@@ -164,8 +165,15 @@ def test_the_marker_this_action_writes_is_the_one_it_can_read(critical):
     """Writer and reader must agree. If they drift, every run is a miss and the
     cache silently does nothing — a dead filter that looks exactly like a cold one."""
     k = key(*ARGS)
-    assert adv.find_cached_verdict([bot(f"{MARKER}\n{adv.cache_marker(k, critical, SECRET)}")],
+    assert adv.find_cached_verdict([bot(f"{MARKER}\n{adv.cache_marker(k, critical, SECRET)}\n{_VALID_REVIEW}")],
                                    MARKER, k, SECRET) is critical
+
+
+def test_a_cached_comment_missing_required_headings_is_a_miss():
+    k = key(*ARGS)
+    incomplete = _VALID_REVIEW.replace("### CRITICAL\nNone\n", "")
+    body = f"{MARKER}\n{adv.cache_marker(k, False, SECRET)}\n## Review\n{incomplete}"
+    assert adv.find_cached_verdict([bot(body)], MARKER, k, SECRET) is None
 
 
 # ── what the key is computed FROM (security#67 follow-up) ─────────────────────
@@ -231,7 +239,7 @@ def _run_main(monkeypatch, tmp_path, base, head, comments, *, diff_identity=None
     monkeypatch.setattr(adv, "fetch_comments", lambda *a: comments)
     monkeypatch.setattr(adv, "delete_previous_comments", lambda *a: None)
     monkeypatch.setattr(adv, "post_comment", lambda tok, rp, n, body: posted.append(body))
-    monkeypatch.setattr(adv, "run_review", lambda *a: calls.append(a) or "No findings.")
+    monkeypatch.setattr(adv, "run_review", lambda *a: calls.append(a) or _VALID_REVIEW)
     if diff_identity is not None:
         monkeypatch.setattr(adv, "diff_identity", diff_identity)
     adv.main()
