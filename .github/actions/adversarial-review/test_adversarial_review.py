@@ -616,3 +616,111 @@ def test_foundry_openai_length_truncation_fails_closed(monkeypatch):
     monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(AzureOpenAI=_AzureClient))
     with pytest.raises(RuntimeError, match="token budget"):
         adv.call_foundry_openai("entra-jwt", "gpt-6.1-terra", "diff", "ctx", "sys")
+
+
+# ── Required heading validation (fail closed) ───────────────────────────────────
+
+_VALID_REVIEW = (
+    "### CRITICAL — exploit-ready\nNone\n"
+    "### HIGH — serious\nNone\n"
+    "### MEDIUM — 90 days\nNone\n"
+    "### LOW — best practice\nNone\n"
+    "### Summary\nClean.\n"
+)
+
+
+def _run_main_with_review(monkeypatch, tmp_path, review, comments=None):
+    out = tmp_path / "out"
+    out.write_text("", encoding="utf-8")
+    posted, calls = [], []
+    for k, v in {
+        "PROVIDER": "anthropic", "REVIEW_API_KEY": "k", "GITHUB_TOKEN": "t",
+        "PR_NUMBER": "1", "REPO": "o/r", "BASE_SHA": "a" * 40, "HEAD_SHA": "b" * 40,
+        "GITHUB_OUTPUT": str(out),
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(adv, "get_diff", lambda *a: "diff --git a/x b/x\n+1\n")
+    monkeypatch.setattr(adv, "get_changed_files", lambda *a: ["x"])
+    monkeypatch.setattr(adv, "get_repo_context", lambda: "ctx")
+    monkeypatch.setattr(adv, "load_suppressions", lambda: [])
+    monkeypatch.setattr(adv, "diff_identity", lambda *a: "diff-id")
+    monkeypatch.setattr(adv, "fetch_comments", lambda *a: comments or [])
+    monkeypatch.setattr(adv, "delete_previous_comments", lambda *a: None)
+    monkeypatch.setattr(adv, "post_comment", lambda tok, rp, n, body: posted.append(body))
+    monkeypatch.setattr(adv, "run_review", lambda *a: calls.append(a) or review)
+    adv.main()
+    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+    return outputs, (posted[0] if posted else None), bool(calls)
+
+
+def test_missing_required_headings_accepts_complete_and_rejects_near_misses():
+    assert adv.missing_required_headings(_VALID_REVIEW) == []
+    assert adv.missing_required_headings(_VALID_REVIEW.lower()) == []
+    assert adv.missing_required_headings(_VALID_REVIEW.replace("### CRITICAL", "## CRITICAL")) == ["### CRITICAL"]
+    assert adv.missing_required_headings(_VALID_REVIEW.replace("### CRITICAL", "### CRITICALITY")) == ["### CRITICAL"]
+    assert adv.missing_required_headings(_VALID_REVIEW.replace("### CRITICAL", "> ### CRITICAL")) == ["### CRITICAL"]
+    assert adv.missing_required_headings(_VALID_REVIEW.replace("### CRITICAL", "###\nCRITICAL")) == ["### CRITICAL"]
+
+
+def test_main_all_headings_present_emits_reviewed_and_caches(monkeypatch, tmp_path):
+    outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, _VALID_REVIEW)
+    assert called and outputs == {"has_critical": "false", "outcome": "reviewed"}
+    assert adv._CACHE_RE.search(body) and "malformed review output" not in body
+
+
+@pytest.mark.parametrize("heading", ["### CRITICAL", "### HIGH", "### Summary"])
+def test_main_missing_heading_fails_closed_without_caching(monkeypatch, tmp_path, heading):
+    incomplete = "\n".join(line for line in _VALID_REVIEW.splitlines() if not line.startswith(heading))
+    outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, incomplete)
+    assert called and outputs == {"has_critical": "", "outcome": "degraded"}
+    assert adv._CACHE_RE.search(body) is None
+    assert "Incomplete/malformed review output" in body and f"`{heading}`" in body
+    assert body.index("Incomplete/malformed") < body.index("## Adversarial AI Security Review")
+
+
+def test_main_ignores_malformed_cached_review(monkeypatch, tmp_path):
+    key = adv.review_cache_key("anthropic", adv.PROVIDERS["anthropic"]["model"],
+                               adv.build_system_prompt([]), "diff-id", "ctx", adv.REVIEWER_SOURCE_SHA256)
+    incomplete = _VALID_REVIEW.replace("### CRITICAL — exploit-ready\nNone\n", "")
+    cached = {"body": f"{adv.PROVIDERS['anthropic']['marker']}\n{adv.cache_marker(key, False, 'k')}\n{incomplete}",
+              "login": adv.TRUSTED_COMMENT_AUTHOR, "type": "Bot"}
+    outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, _VALID_REVIEW, comments=[cached])
+    assert called and outputs == {"has_critical": "false", "outcome": "reviewed"}
+    assert adv._CACHE_RE.search(body)
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_headings_inside_fenced_code_blocks_are_rejected(monkeypatch, tmp_path, fence):
+    fenced = (
+        "### CRITICAL — exploit-ready\nNone\n"
+        f"{fence}markdown\n"
+        "### HIGH — serious\nNone\n"
+        "### MEDIUM — 90 days\nNone\n"
+        "### LOW — best practice\nNone\n"
+        "### Summary\nClean.\n"
+        f"{fence}\n"
+    )
+    assert adv.missing_required_headings(fenced) == [
+        "### HIGH", "### MEDIUM", "### LOW", "### Summary",
+    ]
+    assert adv.has_critical_findings(
+        f"{fence}\n### CRITICAL\n- [a.py:1] bug\n{fence}\n"
+    ) is False
+    outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, fenced)
+    assert called and outputs == {"has_critical": "", "outcome": "degraded"}
+    assert adv._CACHE_RE.search(body) is None
+    assert "Missing required section heading(s)" in body
+
+
+@pytest.mark.parametrize("empty_review,expected_empty", [
+    (_VALID_REVIEW.replace("### CRITICAL — exploit-ready\nNone\n", "### CRITICAL — exploit-ready\n"), ["### CRITICAL"]),
+    (_VALID_REVIEW.replace("### Summary\nClean.\n", "### Summary\n   \n"), ["### Summary"]),
+])
+def test_empty_required_sections_fail_closed_without_caching(monkeypatch, tmp_path, empty_review, expected_empty):
+    assert adv.missing_required_headings(empty_review) == []
+    assert adv.empty_required_sections(empty_review) == expected_empty
+    outputs, body, called = _run_main_with_review(monkeypatch, tmp_path, empty_review)
+    assert called and outputs == {"has_critical": "", "outcome": "degraded"}
+    assert adv._CACHE_RE.search(body) is None
+    assert "Empty required section(s)" in body and f"`{expected_empty[0]}`" in body

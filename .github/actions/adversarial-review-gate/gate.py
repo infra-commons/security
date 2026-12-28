@@ -24,9 +24,8 @@ What each reviewer contributes is classified from three signals it publishes:
   result        the job's own conclusion (success / failure / cancelled / skipped)
   has_critical  the reviewer's verdict, set only when the job completed
   outcome       what the reviewer actually did — `reviewed`, `no-diff`,
-                `api-error`, or `quota-exhausted` (it fails open on transient
-                provider errors, so "completed with no CRITICAL" does not by
-                itself mean "reviewed")
+                `api-error`, `quota-exhausted`, or `degraded` (malformed or
+                incomplete review output missing required headings; blocks)
 
 The `outcome` signal is what keeps this honest. Without it a reviewer that
 failed open is indistinguishable from one that read the diff and found nothing,
@@ -68,6 +67,7 @@ UNKNOWN_OUTCOME = "unknown"      # completed clean, but did not say what it did
 FAILED_OPEN = "failed-open"      # completed clean *because* the provider errored
 QUOTA_EXHAUSTED = "quota-exhausted"  # completed clean *because* the budget ran out
 ERRORED = "errored"              # the job did not complete
+MALFORMED = "malformed"          # completed, but review output omitted required headings
 SKIPPED = "skipped"              # asked to run and did not — a configuration fault
 NOT_REQUIRED = "not-required"    # never asked to run (fork / bot / not enabled)
 
@@ -85,8 +85,10 @@ _FAILED_OPEN = frozenset({FAILED_OPEN})
 _QUOTA = frozenset({QUOTA_EXHAUSTED})
 # Asked to run and produced nothing at all, not even a fail-open.
 _ERRORED = frozenset({ERRORED})
+# Completed, but output omitted required headings — fails closed.
+_MALFORMED = frozenset({MALFORMED})
 # Everything the gate must report as reduced coverage.
-_MISSING = _FAILED_OPEN | _QUOTA | _ERRORED
+_MISSING = _FAILED_OPEN | _QUOTA | _ERRORED | _MALFORMED
 
 # ── Gate results ──────────────────────────────────────────────────────────────
 
@@ -143,6 +145,9 @@ def classify(reviewer: Reviewer) -> str:
         # failure, cancelled, or anything unrecognised. Fail safe.
         return ERRORED
 
+    if reviewer.outcome == "degraded":
+        return MALFORMED
+
     if reviewer.has_critical != "false":
         # Completed but published no verdict. Nothing was decided.
         return ERRORED
@@ -188,6 +193,16 @@ def evaluate(reviewers, quota_marker_open: bool = False) -> Decision:
                 "reusable workflow, then re-run."
             )
         return Decision(BLOCKED, "reviewer-skipped", states, tuple(messages))
+
+    malformed = sorted(n for n, s in states.items() if s == MALFORMED)
+    if malformed:
+        for name in malformed:
+            messages.append(
+                f"::error::The {name} adversarial review returned malformed/incomplete "
+                "review output (missing required section headings) — failing closed. "
+                "Inspect the PR comment and re-run the workflow."
+            )
+        return Decision(BLOCKED, "malformed-review-output", states, tuple(messages))
 
     required = [n for n, s in states.items() if s != NOT_REQUIRED]
     if not required:

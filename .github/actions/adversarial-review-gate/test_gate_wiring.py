@@ -82,7 +82,7 @@ def test_the_reviewer_action_publishes_outcome_and_the_script_sets_it():
     # Every path that leaves main() having written has_critical must also say
     # what it did; a path that writes one and not the other is the silent case.
     assert _emitted_outcomes() == {
-        "reviewed", "no-diff", "api-error", "quota-exhausted"
+        "reviewed", "no-diff", "api-error", "quota-exhausted", "degraded"
     }, _emitted_outcomes()
 
 
