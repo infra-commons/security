@@ -108,7 +108,7 @@ jobs:
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@c22b5c67c8239f3d807974b656bba9a0b4492be0 # main@c22b5c6 (security#260)
+        uses: infra-commons/security/.github/actions/adversarial-review@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#265/#266; foundry stays claude-sonnet-5-5)
         with:
           provider: foundry_claude
           foundry-account: ${{ steps.foundry.outputs.account }}
@@ -164,7 +164,7 @@ jobs:
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
       - id: review
-        uses: infra-commons/security/.github/actions/adversarial-review@c22b5c67c8239f3d807974b656bba9a0b4492be0 # main@c22b5c6 (security#260)
+        uses: infra-commons/security/.github/actions/adversarial-review@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#265/#266; foundry stays claude-sonnet-5-5)
         with:
           provider: foundry_openai
           foundry-account: ${{ steps.foundry.outputs.account }}
@@ -205,7 +205,7 @@ jobs:
 
       - name: Evaluate findings
         id: evaluate
-        uses: infra-commons/security/.github/actions/adversarial-review-gate@b9668606c7272439925f4c6241521768980dfb0a # main@01b8d2e (security#237)
+        uses: infra-commons/security/.github/actions/adversarial-review-gate@03c3c4c23a9290040664144c26e18bc564d6aa8b # main@03c3c4c (security#266)
         with:
           claude-result: ${{ needs.claude.result }}
           claude-has-critical: ${{ needs.claude.outputs.has_critical }}
