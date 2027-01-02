@@ -1605,12 +1605,16 @@ def _patch_is_uses_only(patch: str) -> str | None:
             return f"a uses: line changes more than its ref ({mn['path']})"
         if any(seg in ("", ".", "..") for seg in mn["path"].split("/")):
             return f"a uses: path has an invalid segment ({mn['path']})"
-        owner = mn["path"].split("/", 1)[0].lower()
+        parts = mn["path"].split("/")
+        owner = parts[0].lower()
         a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
         if owner == "infra-commons":
             if a is not None and b is not None and b > a:
                 return f"major version bump in a pin comment (v{a} -> v{b})"
         else:
+            repo_slug = f"{owner}/{parts[1].lower()}"
+            if repo_slug not in _ALLOWED_OFFICIAL_ACTIONS:
+                return f"a changed line is not an infra-commons or allowlisted official action ({mn['path']})"
             if a is None or b is None:
                 return "external action pin bump requires matching major version comments"
             if b != a:
@@ -1722,6 +1726,17 @@ def _pin_moves(api_files):
     return moves
 
 
+_ALLOWED_OFFICIAL_ACTIONS = frozenset({
+    "actions/cache",
+    "actions/checkout",
+    "actions/create-github-app-token",
+    "actions/download-artifact",
+    "actions/github-script",
+    "actions/setup-node",
+    "actions/setup-python",
+    "actions/upload-artifact",
+    "azure/login",
+})
 _MAX_TAG_PAGES = 5
 _MIN_RELEASE_AGE_HOURS = 72
 
@@ -1749,7 +1764,7 @@ def _verify_pin_moves(fetch, moves):
                 return f"infra-commons/{name}@{sha[:12]} is not on its default branch"
             if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
                 return f"infra-commons/{name}@{sha[:12]}: the pin must move forward"
-        elif owner in ("actions", "azure"):
+        elif f"{owner}/{name.lower()}" in _ALLOWED_OFFICIAL_ACTIONS:
             if old == sha:
                 return f"{owner}/{name}@{sha[:12]}: the pin must move forward"
             if major is None:
@@ -1778,7 +1793,7 @@ def _verify_pin_moves(fetch, moves):
                             new_vers[ver] = tname
                     if tsha == old:
                         old_vers.append(ver)
-                if len(tags) < 100 or (new_vers and old_vers):
+                if len(tags) < 100:
                     break
             if not new_vers:
                 return f"{owner}/{name}@{sha[:12]} is not a tagged v{major}.x release"
@@ -1793,6 +1808,9 @@ def _verify_pin_moves(fetch, moves):
                 return f"{owner}/{name}@{sha[:12]}: {best_tag} has no matching GitHub release"
             if rel.get("draft") is not False or rel.get("prerelease") is not False:
                 return f"{owner}/{name}@{sha[:12]}: {best_tag} is a draft or prerelease"
+            target = rel.get("target_commitish")
+            if isinstance(target, str) and re.fullmatch(r"[0-9a-f]{40}", target) and target != sha:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} release target_commitish does not match pinned SHA"
             pub_raw = rel.get("published_at")
             if not isinstance(pub_raw, str) or not pub_raw:
                 return f"{owner}/{name}@{sha[:12]}: {best_tag} release has no published_at"
@@ -1802,10 +1820,25 @@ def _verify_pin_moves(fetch, moves):
                 return f"{owner}/{name}@{sha[:12]}: {best_tag} has invalid published_at"
             if pub.tzinfo is None:
                 return f"{owner}/{name}@{sha[:12]}: {best_tag} published_at has no timezone"
-            if datetime.now(timezone.utc) - pub < timedelta(hours=_MIN_RELEASE_AGE_HOURS):
+            commit = fetch(f"repos/{owner}/{name}/commits/{sha}")
+            cdate_raw = (((commit.get("commit") or {}).get("committer") or {}).get("date")
+                         if isinstance(commit, dict) else None)
+            if not isinstance(cdate_raw, str) or not cdate_raw:
+                return f"{owner}/{name}@{sha[:12]}: commit has no committer date"
+            try:
+                cdate = datetime.fromisoformat(cdate_raw.replace("Z", "+00:00"))
+            except ValueError:
+                return f"{owner}/{name}@{sha[:12]}: commit has invalid committer date"
+            if cdate.tzinfo is None:
+                return f"{owner}/{name}@{sha[:12]}: commit date has no timezone"
+            if cdate > pub + timedelta(minutes=5):
+                return f"{owner}/{name}@{sha[:12]}: commit postdates {best_tag} release published_at"
+            now = datetime.now(timezone.utc)
+            min_age = timedelta(hours=_MIN_RELEASE_AGE_HOURS)
+            if now - pub < min_age or now - cdate < min_age:
                 return f"{owner}/{name}@{sha[:12]}: {best_tag} is within the {_MIN_RELEASE_AGE_HOURS}h release cooldown"
         else:
-            return f"{owner}/{name}@{sha[:12]}: owner is not allowlisted"
+            return f"{owner}/{name}@{sha[:12]}: action repo is not allowlisted"
     return None
 
 

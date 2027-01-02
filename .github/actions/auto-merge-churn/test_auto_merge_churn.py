@@ -556,7 +556,7 @@ def test_official_actions_and_azure_are_pin_bump_candidates_and_tag_verified():
     ]
     assert churn.pin_bump_reason(ext_files) is None
 
-    def make_fetch(tok_tags, tok_rel=None):
+    def make_fetch(tok_tags, tok_rel=None, tok_commit=None):
         api = {
             f"repos/{REPO}/pulls/1": {
                 "user": {"login": DEP}, "base": {"sha": base_sha},
@@ -571,6 +571,9 @@ def test_official_actions_and_azure_are_pin_bump_candidates_and_tag_verified():
                 tok_rel if tok_rel is not None else {
                     "tag_name": "v3.5.0", "published_at": "2026-01-01T00:00:00Z",
                     "draft": False, "prerelease": False}),
+            f"repos/actions/create-github-app-token/commits/{new_sha}": (
+                tok_commit if tok_commit is not None else {
+                    "commit": {"committer": {"date": "2025-12-31T00:00:00Z"}}}),
             "repos/azure/login/tags?per_page=100": [
                 {"name": "v3", "commit": {"sha": new_sha}},
                 {"name": "v3.1.1", "commit": {"sha": new_sha}},
@@ -578,6 +581,8 @@ def test_official_actions_and_azure_are_pin_bump_candidates_and_tag_verified():
             "repos/azure/login/releases/tags/v3.1.1": {
                 "tag_name": "v3.1.1", "published_at": "2026-01-01T00:00:00Z",
                 "draft": False, "prerelease": False},
+            f"repos/azure/login/commits/{new_sha}": {
+                "commit": {"committer": {"date": "2025-12-31T00:00:00Z"}}},
         }
         return lambda path: api[path]
 
@@ -592,10 +597,23 @@ def test_official_actions_and_azure_are_pin_bump_candidates_and_tag_verified():
     assert "old pin has no v3.x release tag" in churn.pin_bump_verdict(untagged_old, REPO, "1")[0]
     fresh_pub = (churn.datetime.now(churn.timezone.utc) - churn.timedelta(hours=12)
                  ).isoformat().replace("+00:00", "Z")
+    fresh_cdate = (churn.datetime.now(churn.timezone.utc) - churn.timedelta(hours=13)
+                   ).isoformat().replace("+00:00", "Z")
     fresh = make_fetch(
         [{"name": "v3.5.0", "commit": {"sha": new_sha}},
          {"name": "v3.4.0", "commit": {"sha": old_sha}}],
         tok_rel={"tag_name": "v3.5.0", "published_at": fresh_pub,
                  "draft": False, "prerelease": False},
+        tok_commit={"commit": {"committer": {"date": fresh_cdate}}},
     )
     assert "release cooldown" in churn.pin_bump_verdict(fresh, REPO, "1")[0]
+    postdated = make_fetch(
+        [{"name": "v3.5.0", "commit": {"sha": new_sha}},
+         {"name": "v3.4.0", "commit": {"sha": old_sha}}],
+        tok_commit={"commit": {"committer": {"date": "2026-06-01T00:00:00Z"}}},
+    )
+    assert "commit postdates" in churn.pin_bump_verdict(postdated, REPO, "1")[0]
+    unlisted = [{"filename": WF, "status": "modified", "patch":
+                 f"@@ -1 +1 @@\n-  uses: actions/unlisted-action@{old_sha} # v1.0.0\n"
+                 f"+  uses: actions/unlisted-action@{new_sha} # v1.1.0\n"}]
+    assert "allowlisted official action" in churn.pin_bump_reason(unlisted)

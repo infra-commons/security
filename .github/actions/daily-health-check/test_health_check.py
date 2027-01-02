@@ -1372,26 +1372,34 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     assert result["approved"] == 1
 
 
-@pytest.mark.parametrize("tok_tags,tok_rel,merged,skipped", [
+@pytest.mark.parametrize("tok_tags,tok_rel,tok_commit,merged,skipped", [
     ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
       {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
      {"tag_name": "v3.5.0", "published_at": "2026-01-01T00:00:00Z",
-      "draft": False, "prerelease": False}, [7], 0),
-    ([], None, [], 1),
+      "draft": False, "prerelease": False},
+     {"commit": {"committer": {"date": "2025-12-31T00:00:00Z"}}}, [7], 0),
+    ([], None, None, [], 1),
     ([{"name": "v3.4.0", "commit": {"sha": "b" * 40}},
-      {"name": "v3.5.0", "commit": {"sha": "a" * 40}}], None, [], 1),
-    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}}], None, [], 1),
+      {"name": "v3.5.0", "commit": {"sha": "a" * 40}}], None, None, [], 1),
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}}], None, None, [], 1),
     ([{"name": "v3", "commit": {"sha": "b" * 40}},
-      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}], None, [], 1),
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}], None, None, [], 1),
     ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
       {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
      {"tag_name": "v3.5.0",
       "published_at": (hc.datetime.now(hc.timezone.utc) - hc.timedelta(hours=12))
       .isoformat().replace("+00:00", "Z"),
-      "draft": False, "prerelease": False}, [], 1),
+      "draft": False, "prerelease": False},
+     {"commit": {"committer": {"date": (hc.datetime.now(hc.timezone.utc) - hc.timedelta(hours=13))
+      .isoformat().replace("+00:00", "Z")}}}, [], 1),
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
+     {"tag_name": "v3.5.0", "published_at": "2026-01-01T00:00:00Z",
+      "draft": False, "prerelease": False},
+     {"commit": {"committer": {"date": "2026-06-01T00:00:00Z"}}}, [], 1),
 ])
 def test_a_dependabot_official_action_bump_checks_tags(
-        dependabot_harness, tok_tags, tok_rel, merged, skipped):
+        dependabot_harness, tok_tags, tok_rel, tok_commit, merged, skipped):
     ext_files = [
         {"filename": ".github/workflows/security.yml", "status": "modified", "patch":
          f"@@ -1 +1 @@\n-    uses: actions/create-github-app-token@{'a' * 40} # v3.4.0\n"
@@ -1403,6 +1411,7 @@ def test_a_dependabot_official_action_bump_checks_tags(
     _pin_bump(dependabot_harness, files=ext_files)
     dependabot_harness["api"]["repos/actions/create-github-app-token/tags?per_page=100"] = tok_tags
     dependabot_harness["api"]["repos/actions/create-github-app-token/releases/tags/v3.5.0"] = tok_rel
+    dependabot_harness["api"][f"repos/actions/create-github-app-token/commits/{'b' * 40}"] = tok_commit
     dependabot_harness["api"]["repos/azure/login/tags?per_page=100"] = [
         {"name": "v3", "commit": {"sha": "b" * 40}},
         {"name": "v3.1.1", "commit": {"sha": "b" * 40}},
@@ -1410,9 +1419,21 @@ def test_a_dependabot_official_action_bump_checks_tags(
     dependabot_harness["api"]["repos/azure/login/releases/tags/v3.1.1"] = {
         "tag_name": "v3.1.1", "published_at": "2026-01-01T00:00:00Z",
         "draft": False, "prerelease": False}
+    dependabot_harness["api"][f"repos/azure/login/commits/{'b' * 40}"] = {
+        "commit": {"committer": {"date": "2025-12-31T00:00:00Z"}}}
     result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
     assert dependabot_harness["merged"] == merged
     assert result["skipped_workflow_files"] == skipped
+
+
+def test_unlisted_official_action_is_refused(dependabot_harness):
+    files = [{"filename": ".github/workflows/security.yml", "status": "modified", "patch":
+              f"@@ -1 +1 @@\n-    uses: actions/unlisted-action@{'a' * 40} # v1.0.0\n"
+              f"+    uses: actions/unlisted-action@{'b' * 40} # v1.1.0\n"}]
+    _pin_bump(dependabot_harness, files=files)
+    result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["merged"] == []
+    assert result["skipped_workflow_files"] == 1
 
 
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/actions/x/action.yml",
