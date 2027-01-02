@@ -1314,7 +1314,11 @@ def test_an_infra_commons_ref_move_is_uses_only():
 
 @pytest.mark.parametrize("patch,why", [
     ("@@ -1 +1 @@\n-    uses: actions/checkout@" + "a" * 40 + "\n"
-     "+    uses: actions/checkout@" + "b" * 40 + "\n", "not an infra-commons"),
+     "+    uses: actions/checkout@" + "b" * 40 + "\n", "matching major version comments"),
+    ("@@ -1 +1 @@\n-    uses: actions/setup-python@" + "a" * 40 + " # v6.2.0\n"
+     "+    uses: actions/setup-python@" + "b" * 40 + " # v7.1.0\n", "major version change"),
+    ("@@ -1 +1 @@\n-    uses: aquasecurity/trivy-action@" + "a" * 40 + " # v0.28.0\n"
+     "+    uses: aquasecurity/trivy-action@" + "b" * 40 + " # v0.29.0\n", "not an infra-commons"),
     (f"@@ -1 +1 @@\n-    uses: {_SEC}@{'a' * 40}\n"
      f"+    uses: infra-commons/security/.github/workflows/other.yml@{'b' * 40}\n",
      "more than its ref"),
@@ -1368,11 +1372,75 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     assert result["approved"] == 1
 
 
+@pytest.mark.parametrize("tok_tags,tok_rel,tok_commit,merged,skipped", [
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
+     {"tag_name": "v3.5.0", "published_at": "2026-01-01T00:00:00Z",
+      "draft": False, "prerelease": False},
+     {"commit": {"committer": {"date": "2025-12-31T00:00:00Z"}}}, [7], 0),
+    ([], None, None, [], 1),
+    ([{"name": "v3.4.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.5.0", "commit": {"sha": "a" * 40}}], None, None, [], 1),
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}}], None, None, [], 1),
+    ([{"name": "v3", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}], None, None, [], 1),
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
+     {"tag_name": "v3.5.0",
+      "published_at": (hc.datetime.now(hc.timezone.utc) - hc.timedelta(hours=12))
+      .isoformat().replace("+00:00", "Z"),
+      "draft": False, "prerelease": False},
+     {"commit": {"committer": {"date": (hc.datetime.now(hc.timezone.utc) - hc.timedelta(hours=13))
+      .isoformat().replace("+00:00", "Z")}}}, [], 1),
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
+     {"tag_name": "v3.5.0", "published_at": "2026-01-01T00:00:00Z",
+      "draft": False, "prerelease": False},
+     {"commit": {"committer": {"date": "2026-06-01T00:00:00Z"}}}, [], 1),
+])
+def test_a_dependabot_official_action_bump_checks_tags(
+        dependabot_harness, tok_tags, tok_rel, tok_commit, merged, skipped):
+    ext_files = [
+        {"filename": ".github/workflows/security.yml", "status": "modified", "patch":
+         f"@@ -1 +1 @@\n-    uses: actions/create-github-app-token@{'a' * 40} # v3.4.0\n"
+         f"+    uses: actions/create-github-app-token@{'b' * 40} # v3.5.0\n"},
+        {"filename": ".github/workflows/azure.yml", "status": "modified", "patch":
+         f"@@ -1 +1 @@\n-    uses: azure/login@{'a' * 40} # v3\n"
+         f"+    uses: azure/login@{'b' * 40} # v3\n"},
+    ]
+    _pin_bump(dependabot_harness, files=ext_files)
+    dependabot_harness["api"]["repos/actions/create-github-app-token/tags?per_page=100"] = tok_tags
+    dependabot_harness["api"]["repos/actions/create-github-app-token/releases/tags/v3.5.0"] = tok_rel
+    dependabot_harness["api"][f"repos/actions/create-github-app-token/commits/{'b' * 40}"] = tok_commit
+    dependabot_harness["api"]["repos/azure/login/tags?per_page=100"] = [
+        {"name": "v3", "commit": {"sha": "b" * 40}},
+        {"name": "v3.1.1", "commit": {"sha": "b" * 40}},
+        {"name": "v3.1.0", "commit": {"sha": "a" * 40}}]
+    dependabot_harness["api"]["repos/azure/login/releases/tags/v3.1.1"] = {
+        "tag_name": "v3.1.1", "published_at": "2026-01-01T00:00:00Z",
+        "draft": False, "prerelease": False}
+    dependabot_harness["api"][f"repos/azure/login/commits/{'b' * 40}"] = {
+        "commit": {"committer": {"date": "2025-12-31T00:00:00Z"}}}
+    result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["merged"] == merged
+    assert result["skipped_workflow_files"] == skipped
+
+
+def test_unlisted_official_action_is_refused(dependabot_harness):
+    files = [{"filename": ".github/workflows/security.yml", "status": "modified", "patch":
+              f"@@ -1 +1 @@\n-    uses: actions/unlisted-action@{'a' * 40} # v1.0.0\n"
+              f"+    uses: actions/unlisted-action@{'b' * 40} # v1.1.0\n"}]
+    _pin_bump(dependabot_harness, files=files)
+    result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["merged"] == []
+    assert result["skipped_workflow_files"] == 1
+
+
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/actions/x/action.yml",
                                   "action.yaml"])
 @pytest.mark.parametrize("patch,merged", [
     (_PIN_PATCH, [7]),
-    (_PIN_PATCH.replace(_SEC, "actions/checkout"), []),
+    (_PIN_PATCH.replace(_SEC, "aquasecurity/trivy-action"), []),
 ])
 def test_action_files_get_the_same_check(dependabot_harness, path, patch, merged):
     """What CI runs includes composite actions: an action-file change is held to
@@ -1448,6 +1516,82 @@ def test_the_merge_is_bound_to_the_head_commit_read(dependabot_harness, monkeypa
     hc.triage_dependabot_prs("o/r", "u", dry_run=False)
     merge = next(c for c in calls if c[:2] == ("pr", "merge"))
     assert merge[-2:] == ("--match-head-commit", _HEAD)
+
+
+def test_merge_method_defaults_to_squash(dependabot_harness, monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: calls.append(a) or "")
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    merge = next(c for c in calls if c[:2] == ("pr", "merge"))
+    assert "--squash" in merge
+    assert "--merge" not in merge
+    assert "--rebase" not in merge
+
+
+def test_merge_method_merge_passes_merge_flag(dependabot_harness, monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: calls.append(a) or "")
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False, merge_method="merge")
+    merge = next(c for c in calls if c[:2] == ("pr", "merge"))
+    assert "--merge" in merge
+    assert "--squash" not in merge
+
+
+def test_merge_method_rebase_passes_rebase_flag(dependabot_harness, monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: calls.append(a) or "")
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False, merge_method="rebase")
+    merge = next(c for c in calls if c[:2] == ("pr", "merge"))
+    assert "--rebase" in merge
+    assert "--squash" not in merge
+
+
+def test_invalid_merge_method_raises_without_calling_gh(monkeypatch):
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: pytest.fail("_gh called"))
+    monkeypatch.setattr(hc, "_gh_json", lambda *a, **k: pytest.fail("_gh_json called"))
+    monkeypatch.setattr(hc, "_gh_capture", lambda *a, **k: pytest.fail("_gh_capture called"))
+    with pytest.raises(ValueError, match="invalid merge_method"):
+        hc.triage_dependabot_prs("o/r", "u", dry_run=False, merge_method="fast-forward")
+
+
+def test_cli_merge_method_forwards_to_triage(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def fake_triage(*args):
+        seen.append(args)
+        return {
+            k: 0 for k in ("approved", "already_approved", "skipped_major", "skipped_unreadable",
+                           "skipped_workflow_files", "skipped_failing_checks",
+                           "skipped_pending_checks", "automerge_refused", "updated", "errors")}
+
+    monkeypatch.setattr(hc, "triage_dependabot_prs", fake_triage)
+    monkeypatch.setattr(hc.sys, "argv", ["hc", "--repo", "o/r", "--run-url", "u",
+                                         "--dependabot-only", "--merge-method", "merge"])
+    hc.main()
+    assert seen == [("o/r", "u", False, True, "merge")]
+
+
+def test_cli_invalid_merge_method_exits_nonzero(monkeypatch):
+    monkeypatch.setattr(hc.sys, "argv", ["hc", "--repo", "o/r", "--run-url", "u",
+                                         "--merge-method", "invalid"])
+    with pytest.raises(SystemExit) as exc:
+        hc.main()
+    assert exc.value.code != 0
+
+
+def test_action_manifest_declares_and_forwards_merge_method():
+    manifest = yaml.safe_load((Path(__file__).parent / "action.yml").read_text(encoding="utf-8"))
+    inp = manifest["inputs"]["merge-method"]
+    assert inp["required"] is False
+    assert inp["default"] == "squash"
+    step = next(s for s in manifest["runs"]["steps"] if s.get("name") == "Run health check")
+    assert step["env"]["MERGE_METHOD"] == "${{ inputs.merge-method }}"
+    assert "--merge-method" in step["run"]
+    assert '"$MERGE_METHOD"' in step["run"]
 
 
 def test_dependabot_only_skips_failed_run_triage(monkeypatch, tmp_path):

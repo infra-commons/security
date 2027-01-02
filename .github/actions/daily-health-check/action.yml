@@ -50,6 +50,10 @@ inputs:
       autofix PRs. For repos that want the merge lane alone.
     required: false
     default: "false"
+  merge-method:
+    description: "Merge method for Dependabot auto-merge: squash | merge | rebase"
+    required: false
+    default: "squash"
 
 runs:
   using: composite
@@ -81,6 +85,7 @@ runs:
         MERGE_DEPENDABOT:  ${{ inputs.merge-dependabot }}
         DRY_RUN:           ${{ inputs.dry-run }}
         DEPENDABOT_ONLY:   ${{ inputs.dependabot-only }}
+        MERGE_METHOD:      ${{ inputs.merge-method }}
       run: |
         MERGE_FLAG=""
         [ "$MERGE_DEPENDABOT" = "false" ] && MERGE_FLAG="--no-merge-dependabot"
@@ -92,6 +97,7 @@ runs:
           --repo          "$REPO" \
           --run-url       "$RUN_URL" \
           --lookback-hours "$LOOKBACK_HOURS" \
+          --merge-method  "$MERGE_METHOD" \
           $MERGE_FLAG \
           $DRY_RUN_FLAG \
           $ONLY_FLAG

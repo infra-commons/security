@@ -10,6 +10,7 @@ The rule is a copy of auto-merge-churn's and daily-health-check's (each composit
 ships on its own pin); test_pin_bump.py holds the three in parity. Fail-closed:
 anything unreadable or unexpected writes eligible=false.
 """
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -20,8 +21,12 @@ CI_DIRS = (".github/workflows/", ".github/actions/")
 CI_FILES = ("action.yml", "action.yaml")
 FILES_PAGE = 100
 _IC_USES_RE = re.compile(
-    r"^(?P<lead> *(?:- +)?uses: +)(?P<path>infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
-    r"@(?P<ref>[0-9a-f]{40})(?P<tail> +#[ A-Za-z0-9._/()@:#+=,\u2013\u2014-]*)? *$")
+    r"^(?P<lead> *(?:- +)?uses: +)"
+    r"(?P<path>(?:infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+|"
+    r"(?:[Aa]ctions|[Aa]zure)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*))"
+    r"@(?P<ref>[0-9a-f]{40})"
+    r"(?P<tail> +#[ A-Za-z0-9._/()@:#+=,;\u2013\u2014-]*)? *$"
+)
 _COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)? *$")
 # A changed line must be printable ASCII, tab, en or em dash (real pin comments
 # carry dashes: klsjapan-com legal-capture callers). The patch is split on "\n"
@@ -37,10 +42,11 @@ def _comment_major(tail):
 
 
 def patch_is_uses_only(patch: str):
-    """None if every changed line of one file's patch is an infra-commons `uses:`
-    SHA move, else why not. Splits on "\\n" only. A run of k removed lines must be
-    followed directly by k added lines, paired in order, so each pair is one
-    position in the file; within a pair only the ref and its comment may differ."""
+    """None if every changed line of one file's patch is an allowlisted `uses:`
+    SHA move (infra-commons/* or official actions/*, azure/*), else why not.
+    Splits on "\\n" only. A run of k removed lines must be followed directly by
+    k added lines, paired in order, so each pair is one position in the file;
+    within a pair only the ref and its comment may differ."""
     pairs, rem, add, hunks = [], [], [], 0
     for line in patch.split("\n") + [" "]:  # the sentinel flushes the last run
         if not hunks and not line.startswith("@@"):
@@ -75,12 +81,25 @@ def patch_is_uses_only(patch: str):
     for old, new in pairs:
         mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
         if not (mo and mn):
-            return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
+            return f"a changed line is not an infra-commons or official actions/azure uses: ref ({new.strip()[:80]!r})"
         if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
             return f"a uses: line changes more than its ref ({mn['path']})"
+        if any(seg in ("", ".", "..") for seg in mn["path"].split("/")):
+            return f"a uses: path has an invalid segment ({mn['path']})"
+        parts = mn["path"].split("/")
+        owner = parts[0].lower()
         a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
-        if a is not None and b is not None and b > a:
-            return f"major version bump in a pin comment (v{a} -> v{b})"
+        if owner == "infra-commons":
+            if a is not None and b is not None and b > a:
+                return f"major version bump in a pin comment (v{a} -> v{b})"
+        else:
+            repo_slug = f"{owner}/{parts[1].lower()}"
+            if repo_slug not in _ALLOWED_OFFICIAL_ACTIONS:
+                return f"a changed line is not an infra-commons or allowlisted official action ({mn['path']})"
+            if a is None or b is None:
+                return "external action pin bump requires matching major version comments"
+            if b != a:
+                return f"major version change in a pin comment (v{a} -> v{b})"
     return None
 
 
@@ -141,20 +160,141 @@ def commits_reason(pr, cmp, repo):
 
 
 def pin_moves(api_files):
-    """(repo, old sha, new sha) for every first-party pin the diff moves, or None if
-    a file adds or drops one: its removed and added infra-commons uses: counts must
-    match, so every added ref is paired. The k-th removed ref is the k-th added's old."""
+    """(owner, repo, old sha, new sha, major) for every allowlisted pin the diff
+    moves, or None if a file adds, drops, or changes target repo: its removed and
+    added allowlisted uses: counts must match, so every added ref is paired. The
+    k-th removed ref is the k-th added's old."""
     moves = set()
     for f in api_files:
         refs = {"-": [], "+": []}
         for line in (f.get("patch") or "").split("\n"):
             m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line[:1] in refs else None
             if m:
-                refs[line[0]].append((m["path"].split("/")[1], m["ref"]))
+                parts = m["path"].split("/")
+                refs[line[0]].append((parts[0].lower(), parts[1], m["ref"], _comment_major(m["tail"])))
         if len(refs["-"]) != len(refs["+"]):
             return None
-        moves |= {(name, old, new) for (name, old), (_, new) in zip(refs["-"], refs["+"])}
+        for (o_owner, o_name, old, _), (n_owner, n_name, new, major) in zip(refs["-"], refs["+"]):
+            if o_owner != n_owner or o_name != n_name:
+                return None
+            moves.add((n_owner, n_name, old, new, major))
     return moves
+
+
+_ALLOWED_OFFICIAL_ACTIONS = frozenset({
+    "actions/cache",
+    "actions/checkout",
+    "actions/create-github-app-token",
+    "actions/download-artifact",
+    "actions/github-script",
+    "actions/setup-node",
+    "actions/setup-python",
+    "actions/upload-artifact",
+    "azure/login",
+})
+_MAX_TAG_PAGES = 5
+_MIN_RELEASE_AGE_HOURS = 72
+
+
+def _parse_semver(tag: str, major: int):
+    if not re.fullmatch(rf"v{major}\.\d+(?:\.\d+)*", tag):
+        return None
+    parts = [int(p) for p in tag[1:].split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _verify_pin_moves(fetch, moves):
+    """None when every (owner, repo, old, sha, major) move is verified, else why not."""
+    for owner, name, old, sha, major in sorted(
+            moves, key=lambda m: (m[0], m[1], m[2], m[3], -1 if m[4] is None else m[4])):
+        if name in (".", ".."):
+            return f"{owner}/{name}@{sha[:12]}: invalid repository name"
+        if owner == "infra-commons":
+            default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
+            status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
+                      .get("status") if default else None)
+            if status not in ("behind", "identical"):
+                return f"infra-commons/{name}@{sha[:12]} is not on its default branch"
+            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
+                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward"
+        elif f"{owner}/{name.lower()}" in _ALLOWED_OFFICIAL_ACTIONS:
+            if old == sha:
+                return f"{owner}/{name}@{sha[:12]}: the pin must move forward"
+            if major is None:
+                return f"{owner}/{name}@{sha[:12]}: external action pin bump requires matching major version comments"
+            new_vers, old_vers = {}, []
+            for page in range(1, _MAX_TAG_PAGES + 1):
+                path = (f"repos/{owner}/{name}/tags?per_page=100"
+                        if page == 1 else f"repos/{owner}/{name}/tags?per_page=100&page={page}")
+                tags = fetch(path)
+                if not isinstance(tags, list):
+                    return f"could not read tags for {owner}/{name}"
+                for t in tags:
+                    if not isinstance(t, dict):
+                        continue
+                    tname = t.get("name")
+                    tcommit = t.get("commit")
+                    tsha = tcommit.get("sha") if isinstance(tcommit, dict) else None
+                    if not isinstance(tname, str) or not isinstance(tsha, str):
+                        continue
+                    ver = _parse_semver(tname, major)
+                    if ver is None:
+                        continue
+                    if tsha == sha:
+                        prev_tag = new_vers.get(ver)
+                        if prev_tag is None or tname.count(".") > prev_tag.count("."):
+                            new_vers[ver] = tname
+                    if tsha == old:
+                        old_vers.append(ver)
+                if len(tags) < 100:
+                    break
+            if not new_vers:
+                return f"{owner}/{name}@{sha[:12]} is not a tagged v{major}.x release"
+            if not old_vers:
+                return f"{owner}/{name}@{old[:12]}: old pin has no v{major}.x release tag"
+            best_ver = max(new_vers)
+            if best_ver <= max(old_vers):
+                return f"{owner}/{name}@{sha[:12]}: the pin must not downgrade"
+            best_tag = new_vers[best_ver]
+            rel = fetch(f"repos/{owner}/{name}/releases/tags/{best_tag}")
+            if not isinstance(rel, dict) or rel.get("tag_name") != best_tag:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} has no matching GitHub release"
+            if rel.get("draft") is not False or rel.get("prerelease") is not False:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} is a draft or prerelease"
+            target = rel.get("target_commitish")
+            if isinstance(target, str) and re.fullmatch(r"[0-9a-f]{40}", target) and target != sha:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} release target_commitish does not match pinned SHA"
+            pub_raw = rel.get("published_at")
+            if not isinstance(pub_raw, str) or not pub_raw:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} release has no published_at"
+            try:
+                pub = datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+            except ValueError:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} has invalid published_at"
+            if pub.tzinfo is None:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} published_at has no timezone"
+            commit = fetch(f"repos/{owner}/{name}/commits/{sha}")
+            cdate_raw = (((commit.get("commit") or {}).get("committer") or {}).get("date")
+                         if isinstance(commit, dict) else None)
+            if not isinstance(cdate_raw, str) or not cdate_raw:
+                return f"{owner}/{name}@{sha[:12]}: commit has no committer date"
+            try:
+                cdate = datetime.fromisoformat(cdate_raw.replace("Z", "+00:00"))
+            except ValueError:
+                return f"{owner}/{name}@{sha[:12]}: commit has invalid committer date"
+            if cdate.tzinfo is None:
+                return f"{owner}/{name}@{sha[:12]}: commit date has no timezone"
+            if cdate > pub + timedelta(minutes=5):
+                return f"{owner}/{name}@{sha[:12]}: commit postdates {best_tag} release published_at"
+            now = datetime.now(timezone.utc)
+            min_age = timedelta(hours=_MIN_RELEASE_AGE_HOURS)
+            if now - pub < min_age or now - cdate < min_age:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} is within the {_MIN_RELEASE_AGE_HOURS}h release cooldown"
+        else:
+            return f"{owner}/{name}@{sha[:12]}: action repo is not allowlisted"
+    return None
 
 
 def pin_bump_verdict(fetch, repo, num, others_allowed=False):
@@ -175,15 +315,10 @@ def pin_bump_verdict(fetch, repo, num, others_allowed=False):
             return why, head
         moves = pin_moves(cmp["files"])
         if moves is None:
-            return "an infra-commons pin is added or dropped, not moved", head
-        for name, old, sha in sorted(moves):
-            default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
-            status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
-                      .get("status") if default else None)
-            if status not in ("behind", "identical"):
-                return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
-            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
-                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
+            return "a pin is added or dropped, not moved", head
+        why = _verify_pin_moves(fetch, moves)
+        if why:
+            return why, head
         return None, head
     except Exception as exc:  # fail closed on anything at all
         return f"could not read the PR: {str(exc)[:120]}", ""

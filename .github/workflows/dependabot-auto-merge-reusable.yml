@@ -150,7 +150,7 @@ jobs:
       # eligible, and touching.
       - name: Check the diff
         id: pin
-        uses: infra-commons/security/.github/actions/dependabot-auto-merge@a5defb3d5dc795e64cac802bbc92e0e823debf39 # main@ad2a52e (security#235)
+        uses: infra-commons/security/.github/actions/dependabot-auto-merge@0c5998950ce1cd80edbae4a6b31d92c42992672e # main@0c59989 (security#275)
         with:
           github-token: ${{ github.token }}
           repo: ${{ github.repository }}
