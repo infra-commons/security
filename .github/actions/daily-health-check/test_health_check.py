@@ -1497,6 +1497,82 @@ def test_the_merge_is_bound_to_the_head_commit_read(dependabot_harness, monkeypa
     assert merge[-2:] == ("--match-head-commit", _HEAD)
 
 
+def test_merge_method_defaults_to_squash(dependabot_harness, monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: calls.append(a) or "")
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    merge = next(c for c in calls if c[:2] == ("pr", "merge"))
+    assert "--squash" in merge
+    assert "--merge" not in merge
+    assert "--rebase" not in merge
+
+
+def test_merge_method_merge_passes_merge_flag(dependabot_harness, monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: calls.append(a) or "")
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False, merge_method="merge")
+    merge = next(c for c in calls if c[:2] == ("pr", "merge"))
+    assert "--merge" in merge
+    assert "--squash" not in merge
+
+
+def test_merge_method_rebase_passes_rebase_flag(dependabot_harness, monkeypatch):
+    calls = []
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: calls.append(a) or "")
+    _clean_bump(dependabot_harness)
+    hc.triage_dependabot_prs("o/r", "u", dry_run=False, merge_method="rebase")
+    merge = next(c for c in calls if c[:2] == ("pr", "merge"))
+    assert "--rebase" in merge
+    assert "--squash" not in merge
+
+
+def test_invalid_merge_method_raises_without_calling_gh(monkeypatch):
+    monkeypatch.setattr(hc, "_gh", lambda *a, **k: pytest.fail("_gh called"))
+    monkeypatch.setattr(hc, "_gh_json", lambda *a, **k: pytest.fail("_gh_json called"))
+    monkeypatch.setattr(hc, "_gh_capture", lambda *a, **k: pytest.fail("_gh_capture called"))
+    with pytest.raises(ValueError, match="invalid merge_method"):
+        hc.triage_dependabot_prs("o/r", "u", dry_run=False, merge_method="fast-forward")
+
+
+def test_cli_merge_method_forwards_to_triage(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def fake_triage(*args):
+        seen.append(args)
+        return {
+            k: 0 for k in ("approved", "already_approved", "skipped_major", "skipped_unreadable",
+                           "skipped_workflow_files", "skipped_failing_checks",
+                           "skipped_pending_checks", "automerge_refused", "updated", "errors")}
+
+    monkeypatch.setattr(hc, "triage_dependabot_prs", fake_triage)
+    monkeypatch.setattr(hc.sys, "argv", ["hc", "--repo", "o/r", "--run-url", "u",
+                                         "--dependabot-only", "--merge-method", "merge"])
+    hc.main()
+    assert seen == [("o/r", "u", False, True, "merge")]
+
+
+def test_cli_invalid_merge_method_exits_nonzero(monkeypatch):
+    monkeypatch.setattr(hc.sys, "argv", ["hc", "--repo", "o/r", "--run-url", "u",
+                                         "--merge-method", "invalid"])
+    with pytest.raises(SystemExit) as exc:
+        hc.main()
+    assert exc.value.code != 0
+
+
+def test_action_manifest_declares_and_forwards_merge_method():
+    manifest = yaml.safe_load((Path(__file__).parent / "action.yml").read_text(encoding="utf-8"))
+    inp = manifest["inputs"]["merge-method"]
+    assert inp["required"] is False
+    assert inp["default"] == "squash"
+    step = next(s for s in manifest["runs"]["steps"] if s.get("name") == "Run health check")
+    assert step["env"]["MERGE_METHOD"] == "${{ inputs.merge-method }}"
+    assert "--merge-method" in step["run"]
+    assert '"$MERGE_METHOD"' in step["run"]
+
+
 def test_dependabot_only_skips_failed_run_triage(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(hc, "triage_dependabot_prs", lambda *a: {
