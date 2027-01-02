@@ -1805,13 +1805,19 @@ def _update_branch(repo: str, number: int, head_sha: str, env: dict) -> bool:
     return True
 
 
+_VALID_MERGE_METHODS = ("squash", "merge", "rebase")
+
+
 def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool,
-                          update_behind: bool = False) -> dict:
+                          update_behind: bool = False,
+                          merge_method: str = "squash") -> dict:
     """Approve and enable auto-merge for eligible Dependabot PRs.
 
     `update_behind` also updates the branch of ONE armed PR that is behind a strict
     base. One per run: the first merge puts every other PR behind again, so updating
     them all would only burn CI."""
+    if merge_method not in _VALID_MERGE_METHODS:
+        raise ValueError(f"invalid merge_method: {merge_method!r}")
     prs = _gh_json(
         "pr", "list",
         "--repo", repo,
@@ -1913,7 +1919,7 @@ def triage_dependabot_prs(repo: str, health_run_url: str, dry_run: bool,
         try:
             # Bound to the commit whose diff and checks were read above.
             pin = ("--match-head-commit", head_sha) if head_sha else ()
-            _gh("pr", "merge", str(number), "--repo", repo, "--auto", "--squash", *pin,
+            _gh("pr", "merge", str(number), "--repo", repo, "--auto", f"--{merge_method}", *pin,
                 env=approve_env)
             print("    → auto-merge enabled")
             if (update_behind and approve_env is not None and not updated
@@ -2375,6 +2381,7 @@ def main() -> None:
     # The Dependabot triage alone: no failed-run triage, re-runs, issues or autofix
     # PRs. For repos that want only the merge lane (infra-commons, meta#2014).
     parser.add_argument("--dependabot-only", action="store_true")
+    parser.add_argument("--merge-method", choices=_VALID_MERGE_METHODS, default="squash")
     args = parser.parse_args()
 
     print(
@@ -2395,7 +2402,7 @@ def main() -> None:
     if args.merge_dependabot:
         print("── Dependabot PRs ────────────────────────────────────────────────────")
         dep = triage_dependabot_prs(args.repo, args.run_url, args.dry_run,
-                                    args.dependabot_only)
+                                    args.dependabot_only, args.merge_method)
         summary["dependabot"] = dep
         print(
             f"  approved={dep['approved']} | "
