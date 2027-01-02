@@ -1314,7 +1314,11 @@ def test_an_infra_commons_ref_move_is_uses_only():
 
 @pytest.mark.parametrize("patch,why", [
     ("@@ -1 +1 @@\n-    uses: actions/checkout@" + "a" * 40 + "\n"
-     "+    uses: actions/checkout@" + "b" * 40 + "\n", "not an infra-commons"),
+     "+    uses: actions/checkout@" + "b" * 40 + "\n", "matching major version comments"),
+    ("@@ -1 +1 @@\n-    uses: actions/setup-python@" + "a" * 40 + " # v6.2.0\n"
+     "+    uses: actions/setup-python@" + "b" * 40 + " # v7.1.0\n", "major version change"),
+    ("@@ -1 +1 @@\n-    uses: aquasecurity/trivy-action@" + "a" * 40 + " # v0.28.0\n"
+     "+    uses: aquasecurity/trivy-action@" + "b" * 40 + " # v0.29.0\n", "not an infra-commons"),
     (f"@@ -1 +1 @@\n-    uses: {_SEC}@{'a' * 40}\n"
      f"+    uses: infra-commons/security/.github/workflows/other.yml@{'b' * 40}\n",
      "more than its ref"),
@@ -1368,11 +1372,38 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     assert result["approved"] == 1
 
 
+@pytest.mark.parametrize("tok_tags,merged,skipped", [
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}], [7], 0),
+    ([], [], 1),
+    ([{"name": "v3.4.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.5.0", "commit": {"sha": "a" * 40}}], [], 1),
+])
+def test_a_dependabot_official_action_bump_checks_tags(
+        dependabot_harness, tok_tags, merged, skipped):
+    ext_files = [
+        {"filename": ".github/workflows/security.yml", "status": "modified", "patch":
+         f"@@ -1 +1 @@\n-    uses: actions/create-github-app-token@{'a' * 40} # v3.4.0\n"
+         f"+    uses: actions/create-github-app-token@{'b' * 40} # v3.5.0\n"},
+        {"filename": ".github/workflows/azure.yml", "status": "modified", "patch":
+         f"@@ -1 +1 @@\n-    uses: azure/login@{'a' * 40} # v3\n"
+         f"+    uses: azure/login@{'b' * 40} # v3\n"},
+    ]
+    _pin_bump(dependabot_harness, files=ext_files)
+    dependabot_harness["api"]["repos/actions/create-github-app-token/tags?per_page=100"] = tok_tags
+    dependabot_harness["api"]["repos/azure/login/tags?per_page=100"] = [
+        {"name": "v3", "commit": {"sha": "b" * 40}},
+        {"name": "v3.1.1", "commit": {"sha": "b" * 40}}]
+    result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
+    assert dependabot_harness["merged"] == merged
+    assert result["skipped_workflow_files"] == skipped
+
+
 @pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/actions/x/action.yml",
                                   "action.yaml"])
 @pytest.mark.parametrize("patch,merged", [
     (_PIN_PATCH, [7]),
-    (_PIN_PATCH.replace(_SEC, "actions/checkout"), []),
+    (_PIN_PATCH.replace(_SEC, "aquasecurity/trivy-action"), []),
 ])
 def test_action_files_get_the_same_check(dependabot_harness, path, patch, merged):
     """What CI runs includes composite actions: an action-file change is held to

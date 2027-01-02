@@ -20,8 +20,12 @@ CI_DIRS = (".github/workflows/", ".github/actions/")
 CI_FILES = ("action.yml", "action.yaml")
 FILES_PAGE = 100
 _IC_USES_RE = re.compile(
-    r"^(?P<lead> *(?:- +)?uses: +)(?P<path>infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
-    r"@(?P<ref>[0-9a-f]{40})(?P<tail> +#[ A-Za-z0-9._/()@:#+=,\u2013\u2014-]*)? *$")
+    r"^(?P<lead> *(?:- +)?uses: +)"
+    r"(?P<path>(?:infra-commons/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+|"
+    r"(?:[Aa]ctions|[Aa]zure)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*))"
+    r"@(?P<ref>[0-9a-f]{40})"
+    r"(?P<tail> +#[ A-Za-z0-9._/()@:#+=,;\u2013\u2014-]*)? *$"
+)
 _COMMENT_VER_RE = re.compile(r"v(\d+)(?:\.\d+)*\)? *$")
 # A changed line must be printable ASCII, tab, en or em dash (real pin comments
 # carry dashes: klsjapan-com legal-capture callers). The patch is split on "\n"
@@ -37,10 +41,11 @@ def _comment_major(tail):
 
 
 def patch_is_uses_only(patch: str):
-    """None if every changed line of one file's patch is an infra-commons `uses:`
-    SHA move, else why not. Splits on "\\n" only. A run of k removed lines must be
-    followed directly by k added lines, paired in order, so each pair is one
-    position in the file; within a pair only the ref and its comment may differ."""
+    """None if every changed line of one file's patch is an allowlisted `uses:`
+    SHA move (infra-commons/* or official actions/*, azure/*), else why not.
+    Splits on "\\n" only. A run of k removed lines must be followed directly by
+    k added lines, paired in order, so each pair is one position in the file;
+    within a pair only the ref and its comment may differ."""
     pairs, rem, add, hunks = [], [], [], 0
     for line in patch.split("\n") + [" "]:  # the sentinel flushes the last run
         if not hunks and not line.startswith("@@"):
@@ -75,12 +80,19 @@ def patch_is_uses_only(patch: str):
     for old, new in pairs:
         mo, mn = _IC_USES_RE.match(old), _IC_USES_RE.match(new)
         if not (mo and mn):
-            return f"a changed line is not an infra-commons uses: ref ({new.strip()[:80]!r})"
+            return f"a changed line is not an infra-commons or official actions/azure uses: ref ({new.strip()[:80]!r})"
         if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
             return f"a uses: line changes more than its ref ({mn['path']})"
+        owner = mn["path"].split("/", 1)[0].lower()
         a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
-        if a is not None and b is not None and b > a:
-            return f"major version bump in a pin comment (v{a} -> v{b})"
+        if owner == "infra-commons":
+            if a is not None and b is not None and b > a:
+                return f"major version bump in a pin comment (v{a} -> v{b})"
+        else:
+            if a is None or b is None:
+                return "external action pin bump requires matching major version comments"
+            if b != a:
+                return f"major version change in a pin comment (v{a} -> v{b})"
     return None
 
 
@@ -141,19 +153,24 @@ def commits_reason(pr, cmp, repo):
 
 
 def pin_moves(api_files):
-    """(repo, old sha, new sha) for every first-party pin the diff moves, or None if
-    a file adds or drops one: its removed and added infra-commons uses: counts must
-    match, so every added ref is paired. The k-th removed ref is the k-th added's old."""
+    """(owner, repo, old sha, new sha, major) for every allowlisted pin the diff
+    moves, or None if a file adds, drops, or changes target repo: its removed and
+    added allowlisted uses: counts must match, so every added ref is paired. The
+    k-th removed ref is the k-th added's old."""
     moves = set()
     for f in api_files:
         refs = {"-": [], "+": []}
         for line in (f.get("patch") or "").split("\n"):
             m = _IC_USES_RE.match(line[1:].removesuffix("\r")) if line[:1] in refs else None
             if m:
-                refs[line[0]].append((m["path"].split("/")[1], m["ref"]))
+                parts = m["path"].split("/")
+                refs[line[0]].append((parts[0].lower(), parts[1], m["ref"], _comment_major(m["tail"])))
         if len(refs["-"]) != len(refs["+"]):
             return None
-        moves |= {(name, old, new) for (name, old), (_, new) in zip(refs["-"], refs["+"])}
+        for (o_owner, o_name, old, _), (n_owner, n_name, new, major) in zip(refs["-"], refs["+"]):
+            if o_owner != n_owner or o_name != n_name:
+                return None
+            moves.add((n_owner, n_name, old, new, major))
     return moves
 
 
@@ -175,15 +192,52 @@ def pin_bump_verdict(fetch, repo, num, others_allowed=False):
             return why, head
         moves = pin_moves(cmp["files"])
         if moves is None:
-            return "an infra-commons pin is added or dropped, not moved", head
-        for name, old, sha in sorted(moves):
-            default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
-            status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
-                      .get("status") if default else None)
-            if status not in ("behind", "identical"):
-                return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
-            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
-                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
+            return "a pin is added or dropped, not moved", head
+        for owner, name, old, sha, major in sorted(
+                moves, key=lambda m: (m[0], m[1], m[2], m[3], -1 if m[4] is None else m[4])):
+            if name in (".", ".."):
+                return f"{owner}/{name}@{sha[:12]}: invalid repository name", head
+            if owner == "infra-commons":
+                default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
+                status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
+                          .get("status") if default else None)
+                if status not in ("behind", "identical"):
+                    return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
+                if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
+                    return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
+            elif owner in ("actions", "azure"):
+                if old == sha:
+                    return f"{owner}/{name}@{sha[:12]}: the pin must move forward", head
+                if major is None:
+                    return f"{owner}/{name}@{sha[:12]}: external action pin bump requires matching major version comments", head
+                tags = fetch(f"repos/{owner}/{name}/tags?per_page=100")
+                if not isinstance(tags, list):
+                    return f"could not read tags for {owner}/{name}", head
+                tag_re = re.compile(rf"v{major}(?:\.\d+)*")
+                semver_re = re.compile(rf"v{major}\.\d+(?:\.\d+)*")
+                new_tags, new_vers, old_vers = [], [], []
+                for t in tags:
+                    if not isinstance(t, dict):
+                        continue
+                    tname = t.get("name")
+                    tcommit = t.get("commit")
+                    tsha = tcommit.get("sha") if isinstance(tcommit, dict) else None
+                    if not isinstance(tname, str) or not isinstance(tsha, str):
+                        continue
+                    if tsha == sha and tag_re.fullmatch(tname):
+                        new_tags.append(tname)
+                    if semver_re.fullmatch(tname):
+                        ver = tuple(int(p) for p in tname[1:].split("."))
+                        if tsha == sha:
+                            new_vers.append(ver)
+                        if tsha == old:
+                            old_vers.append(ver)
+                if not new_tags:
+                    return f"{owner}/{name}@{sha[:12]} is not a tagged v{major} release", head
+                if old_vers and (not new_vers or max(new_vers) < max(old_vers)):
+                    return f"{owner}/{name}@{sha[:12]}: the pin must not downgrade", head
+            else:
+                return f"{owner}/{name}@{sha[:12]}: owner is not allowlisted", head
         return None, head
     except Exception as exc:  # fail closed on anything at all
         return f"could not read the PR: {str(exc)[:120]}", ""
