@@ -90,6 +90,11 @@ on:
         type: boolean
         required: false
         default: false
+      merge_method:
+        description: "Merge method for Dependabot auto-merge: squash | merge | rebase."
+        type: string
+        required: false
+        default: squash
       azure_client_id:
         description: "Entra ID app registration client ID (UUID) for GitHub OIDC login to Azure AI Foundry."
         type: string
@@ -167,7 +172,7 @@ jobs:
           echo "::add-mask::${TOKEN}"
           echo "token=${TOKEN}" >> "$GITHUB_OUTPUT"
 
-      - uses: infra-commons/security/.github/actions/daily-health-check@2095ff37813d8cba1b11b95387549be4de3df86e # main@2095ff3 (security#241)
+      - uses: infra-commons/security/.github/actions/daily-health-check@0c5998950ce1cd80edbae4a6b31d92c42992672e # main@0c59989 (security#275, #276)
         with:
           github-token:       ${{ github.token }}
           approve-token:      ${{ steps.approver.outputs.token }}
@@ -179,3 +184,4 @@ jobs:
           merge-dependabot:  ${{ inputs.merge_dependabot }}
           dry-run:           ${{ inputs.dry_run }}
           dependabot-only:   ${{ inputs.dependabot_only }}
+          merge-method:      ${{ inputs.merge_method }}

@@ -90,6 +90,11 @@ on:
         type: boolean
         required: false
         default: false
+      merge_method:
+        description: "Merge method for Dependabot auto-merge: squash | merge | rebase."
+        type: string
+        required: false
+        default: squash
     secrets:
       ANTHROPIC_API_KEY:
         required: false   # Falls back to pattern-only diagnosis without it
@@ -141,7 +146,7 @@ jobs:
           app-id:      ${{ secrets.approve_app_id }}
           private-key: ${{ secrets.approve_app_private_key }}
 
-      - uses: infra-commons/security/.github/actions/daily-health-check@2db262668c48fc93f23359598f890ef71d809814 # main@2db2626 (security#258)
+      - uses: infra-commons/security/.github/actions/daily-health-check@0c5998950ce1cd80edbae4a6b31d92c42992672e # main@0c59989 (security#275, #276)
         with:
           github-token:      ${{ github.token }}
           # Used to approve Dependabot PRs (github.token cannot) AND to enable
@@ -157,3 +162,4 @@ jobs:
           merge-dependabot:  ${{ inputs.merge_dependabot }}
           dry-run:           ${{ inputs.dry_run }}
           dependabot-only:   ${{ inputs.dependabot_only }}
+          merge-method:      ${{ inputs.merge_method }}
