@@ -36,7 +36,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-    uses: infra-commons/security/.github/workflows/adversarial-review-reusable.yml@3d2b5fae1d46aa4297aa99ef76f6abcdf7675539 # main @ 3d2b5fa, same pin as infra-commons/meta
+    uses: infra-commons/security/.github/workflows/adversarial-review-reusable.yml@a5b4e1831cbd24085db1afa627c6532b9f773aa1 # main @ 3d2b5fa, same pin as infra-commons/meta
     with:
       run-openai: true
     secrets:
