@@ -392,18 +392,26 @@ def gh_json(*args):
 APPROVAL_PREFIX = "Auto-approved by auto-merge-churn"
 
 
+def _is_our_review(r: dict) -> bool:
+    return (
+        (r.get("user") or {}).get("type") == "Bot"
+        and (r.get("body") or "").startswith(APPROVAL_PREFIX)
+    )
+
+
 def revoke(repo: str, num: str, auto_merge_armed: bool) -> bool:
     """Undo a previous run's approval and auto-merge on a PR that is no longer
     eligible. Returns False if anything that should have been undone was not.
+
+    Only disables auto-merge when this action has ever approved the PR (active
+    or already dismissed, e.g. via `dismiss_stale_reviews: true`), so it never
+    disarms auto-merge enabled by another workflow (such as
+    dependabot-auto-merge) or a human.
     """
     ok = True
     reviews = gh_json("api", f"repos/{repo}/pulls/{num}/reviews?per_page=100")
-    ours = [
-        r for r in reviews
-        if r.get("state") == "APPROVED"
-        and (r.get("user") or {}).get("type") == "Bot"
-        and (r.get("body") or "").startswith(APPROVAL_PREFIX)
-    ]
+    ours = [r for r in reviews if r.get("state") == "APPROVED" and _is_our_review(r)]
+    ever_approved_by_us = any(_is_our_review(r) for r in reviews)
     for r in ours:
         try:
             subprocess.run(
@@ -418,7 +426,7 @@ def revoke(repo: str, num: str, auto_merge_armed: bool) -> bool:
             print(f"  ERROR: could not dismiss approval {r['id']}: "
                   f"{exc.stderr.strip()[:120]}", file=sys.stderr)
             ok = False
-    if auto_merge_armed:
+    if auto_merge_armed and ever_approved_by_us:
         try:
             subprocess.run(
                 ["gh", "pr", "merge", num, "--repo", repo, "--disable-auto"],
@@ -428,6 +436,9 @@ def revoke(repo: str, num: str, auto_merge_armed: bool) -> bool:
             print(f"  ERROR: could not disable auto-merge: {exc.stderr.strip()[:120]}",
                   file=sys.stderr)
             ok = False
+    elif auto_merge_armed:
+        print("  auto-merge was armed by another workflow (never approved by "
+              "auto-merge-churn); leaving it untouched")
     return ok
 
 

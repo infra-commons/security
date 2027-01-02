@@ -331,6 +331,36 @@ def test_an_ineligible_pr_with_nothing_to_revoke_makes_no_write(monkeypatch):
     assert calls == []
 
 
+@pytest.mark.parametrize("reviews", [
+    [],
+    [
+        _approval(1, body="LGTM", user_type="User"),
+        _approval(2, body="Auto-approved by dependabot-auto-merge", user_type="Bot"),
+        _approval(3, user_type="User"),
+    ],
+])
+def test_ineligible_pr_armed_by_other_workflow_keeps_auto_merge(monkeypatch, capsys, reviews):
+    _set_main_env(monkeypatch)
+    monkeypatch.setattr(churn, "gh_json",
+                        _view(["src/app.py"], armed={"enabledAt": "x"}, reviews=reviews))
+    calls = _record(monkeypatch)
+    churn.main()
+    assert calls == []
+    assert "leaving it untouched" in capsys.readouterr().out
+
+
+def test_ineligible_pr_with_dismissed_our_approval_still_disables_auto_merge(monkeypatch):
+    _set_main_env(monkeypatch)
+    monkeypatch.setattr(churn, "gh_json",
+                        _view(["src/app.py"], armed={"enabledAt": "x"},
+                              reviews=[_approval(1, state="DISMISSED")]))
+    calls = _record(monkeypatch)
+    churn.main()
+    assert len(calls) == 1
+    assert any("--disable-auto" in c for c in calls)
+    assert not any("/dismissals" in a for c in calls for a in c)
+
+
 @pytest.mark.parametrize("failing", ["/dismissals", "--disable-auto"])
 def test_a_revoke_that_fails_exits_non_zero(monkeypatch, failing):
     _set_main_env(monkeypatch)
