@@ -457,7 +457,7 @@ def test_official_actions_and_azure_are_pin_bump_candidates_and_tag_verified():
     ]
     assert churn.pin_bump_reason(ext_files) is None
 
-    def make_fetch(tok_tags):
+    def make_fetch(tok_tags, tok_rel=None):
         api = {
             f"repos/{REPO}/pulls/1": {
                 "user": {"login": DEP}, "base": {"sha": base_sha},
@@ -468,16 +468,35 @@ def test_official_actions_and_azure_are_pin_bump_candidates_and_tag_verified():
                              "committer": {"login": "web-flow"},
                              "commit": {"verification": {"verified": True}}}]},
             "repos/actions/create-github-app-token/tags?per_page=100": tok_tags,
+            "repos/actions/create-github-app-token/releases/tags/v3.5.0": (
+                tok_rel if tok_rel is not None else {
+                    "tag_name": "v3.5.0", "published_at": "2026-01-01T00:00:00Z",
+                    "draft": False, "prerelease": False}),
             "repos/azure/login/tags?per_page=100": [
                 {"name": "v3", "commit": {"sha": new_sha}},
-                {"name": "v3.1.1", "commit": {"sha": new_sha}}],
+                {"name": "v3.1.1", "commit": {"sha": new_sha}},
+                {"name": "v3.1.0", "commit": {"sha": old_sha}}],
+            "repos/azure/login/releases/tags/v3.1.1": {
+                "tag_name": "v3.1.1", "published_at": "2026-01-01T00:00:00Z",
+                "draft": False, "prerelease": False},
         }
         return lambda path: api[path]
 
     ok = make_fetch([{"name": "v3.5.0", "commit": {"sha": new_sha}},
                      {"name": "v3.4.0", "commit": {"sha": old_sha}}])
     assert churn.pin_bump_verdict(ok, REPO, "1") == (None, HEAD)
-    assert "not a tagged v3 release" in churn.pin_bump_verdict(make_fetch([]), REPO, "1")[0]
+    assert "not a tagged v3.x release" in churn.pin_bump_verdict(make_fetch([]), REPO, "1")[0]
     downgrade = make_fetch([{"name": "v3.4.0", "commit": {"sha": new_sha}},
                             {"name": "v3.5.0", "commit": {"sha": old_sha}}])
     assert "must not downgrade" in churn.pin_bump_verdict(downgrade, REPO, "1")[0]
+    untagged_old = make_fetch([{"name": "v3.5.0", "commit": {"sha": new_sha}}])
+    assert "old pin has no v3.x release tag" in churn.pin_bump_verdict(untagged_old, REPO, "1")[0]
+    fresh_pub = (churn.datetime.now(churn.timezone.utc) - churn.timedelta(hours=12)
+                 ).isoformat().replace("+00:00", "Z")
+    fresh = make_fetch(
+        [{"name": "v3.5.0", "commit": {"sha": new_sha}},
+         {"name": "v3.4.0", "commit": {"sha": old_sha}}],
+        tok_rel={"tag_name": "v3.5.0", "published_at": fresh_pub,
+                 "draft": False, "prerelease": False},
+    )
+    assert "release cooldown" in churn.pin_bump_verdict(fresh, REPO, "1")[0]

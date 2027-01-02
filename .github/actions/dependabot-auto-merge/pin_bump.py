@@ -10,6 +10,7 @@ The rule is a copy of auto-merge-churn's and daily-health-check's (each composit
 ships on its own pin); test_pin_bump.py holds the three in parity. Fail-closed:
 anything unreadable or unexpected writes eligible=false.
 """
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -83,6 +84,8 @@ def patch_is_uses_only(patch: str):
             return f"a changed line is not an infra-commons or official actions/azure uses: ref ({new.strip()[:80]!r})"
         if mo["lead"] != mn["lead"] or mo["path"] != mn["path"]:
             return f"a uses: line changes more than its ref ({mn['path']})"
+        if any(seg in ("", ".", "..") for seg in mn["path"].split("/")):
+            return f"a uses: path has an invalid segment ({mn['path']})"
         owner = mn["path"].split("/", 1)[0].lower()
         a, b = _comment_major(mo["tail"]), _comment_major(mn["tail"])
         if owner == "infra-commons":
@@ -174,6 +177,93 @@ def pin_moves(api_files):
     return moves
 
 
+_MAX_TAG_PAGES = 5
+_MIN_RELEASE_AGE_HOURS = 72
+
+
+def _parse_semver(tag: str, major: int):
+    if not re.fullmatch(rf"v{major}\.\d+(?:\.\d+)*", tag):
+        return None
+    parts = [int(p) for p in tag[1:].split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _verify_pin_moves(fetch, moves):
+    """None when every (owner, repo, old, sha, major) move is verified, else why not."""
+    for owner, name, old, sha, major in sorted(
+            moves, key=lambda m: (m[0], m[1], m[2], m[3], -1 if m[4] is None else m[4])):
+        if name in (".", ".."):
+            return f"{owner}/{name}@{sha[:12]}: invalid repository name"
+        if owner == "infra-commons":
+            default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
+            status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
+                      .get("status") if default else None)
+            if status not in ("behind", "identical"):
+                return f"infra-commons/{name}@{sha[:12]} is not on its default branch"
+            if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
+                return f"infra-commons/{name}@{sha[:12]}: the pin must move forward"
+        elif owner in ("actions", "azure"):
+            if old == sha:
+                return f"{owner}/{name}@{sha[:12]}: the pin must move forward"
+            if major is None:
+                return f"{owner}/{name}@{sha[:12]}: external action pin bump requires matching major version comments"
+            new_vers, old_vers = {}, []
+            for page in range(1, _MAX_TAG_PAGES + 1):
+                path = (f"repos/{owner}/{name}/tags?per_page=100"
+                        if page == 1 else f"repos/{owner}/{name}/tags?per_page=100&page={page}")
+                tags = fetch(path)
+                if not isinstance(tags, list):
+                    return f"could not read tags for {owner}/{name}"
+                for t in tags:
+                    if not isinstance(t, dict):
+                        continue
+                    tname = t.get("name")
+                    tcommit = t.get("commit")
+                    tsha = tcommit.get("sha") if isinstance(tcommit, dict) else None
+                    if not isinstance(tname, str) or not isinstance(tsha, str):
+                        continue
+                    ver = _parse_semver(tname, major)
+                    if ver is None:
+                        continue
+                    if tsha == sha:
+                        prev_tag = new_vers.get(ver)
+                        if prev_tag is None or tname.count(".") > prev_tag.count("."):
+                            new_vers[ver] = tname
+                    if tsha == old:
+                        old_vers.append(ver)
+                if len(tags) < 100 or (new_vers and old_vers):
+                    break
+            if not new_vers:
+                return f"{owner}/{name}@{sha[:12]} is not a tagged v{major}.x release"
+            if not old_vers:
+                return f"{owner}/{name}@{old[:12]}: old pin has no v{major}.x release tag"
+            best_ver = max(new_vers)
+            if best_ver <= max(old_vers):
+                return f"{owner}/{name}@{sha[:12]}: the pin must not downgrade"
+            best_tag = new_vers[best_ver]
+            rel = fetch(f"repos/{owner}/{name}/releases/tags/{best_tag}")
+            if not isinstance(rel, dict) or rel.get("tag_name") != best_tag:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} has no matching GitHub release"
+            if rel.get("draft") is not False or rel.get("prerelease") is not False:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} is a draft or prerelease"
+            pub_raw = rel.get("published_at")
+            if not isinstance(pub_raw, str) or not pub_raw:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} release has no published_at"
+            try:
+                pub = datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+            except ValueError:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} has invalid published_at"
+            if pub.tzinfo is None:
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} published_at has no timezone"
+            if datetime.now(timezone.utc) - pub < timedelta(hours=_MIN_RELEASE_AGE_HOURS):
+                return f"{owner}/{name}@{sha[:12]}: {best_tag} is within the {_MIN_RELEASE_AGE_HOURS}h release cooldown"
+        else:
+            return f"{owner}/{name}@{sha[:12]}: owner is not allowlisted"
+    return None
+
+
 def pin_bump_verdict(fetch, repo, num, others_allowed=False):
     """(why, head): `why` is None when PR `num` is eligible. `fetch(path)` returns
     parsed REST JSON or raises. Base and head come from ONE pulls read and the diff
@@ -193,51 +283,9 @@ def pin_bump_verdict(fetch, repo, num, others_allowed=False):
         moves = pin_moves(cmp["files"])
         if moves is None:
             return "a pin is added or dropped, not moved", head
-        for owner, name, old, sha, major in sorted(
-                moves, key=lambda m: (m[0], m[1], m[2], m[3], -1 if m[4] is None else m[4])):
-            if name in (".", ".."):
-                return f"{owner}/{name}@{sha[:12]}: invalid repository name", head
-            if owner == "infra-commons":
-                default = fetch(f"repos/infra-commons/{name}").get("default_branch") or ""
-                status = (fetch(f"repos/infra-commons/{name}/compare/{default}...{sha}")
-                          .get("status") if default else None)
-                if status not in ("behind", "identical"):
-                    return f"infra-commons/{name}@{sha[:12]} is not on its default branch", head
-                if fetch(f"repos/infra-commons/{name}/compare/{old}...{sha}").get("status") != "ahead":
-                    return f"infra-commons/{name}@{sha[:12]}: the pin must move forward", head
-            elif owner in ("actions", "azure"):
-                if old == sha:
-                    return f"{owner}/{name}@{sha[:12]}: the pin must move forward", head
-                if major is None:
-                    return f"{owner}/{name}@{sha[:12]}: external action pin bump requires matching major version comments", head
-                tags = fetch(f"repos/{owner}/{name}/tags?per_page=100")
-                if not isinstance(tags, list):
-                    return f"could not read tags for {owner}/{name}", head
-                tag_re = re.compile(rf"v{major}(?:\.\d+)*")
-                semver_re = re.compile(rf"v{major}\.\d+(?:\.\d+)*")
-                new_tags, new_vers, old_vers = [], [], []
-                for t in tags:
-                    if not isinstance(t, dict):
-                        continue
-                    tname = t.get("name")
-                    tcommit = t.get("commit")
-                    tsha = tcommit.get("sha") if isinstance(tcommit, dict) else None
-                    if not isinstance(tname, str) or not isinstance(tsha, str):
-                        continue
-                    if tsha == sha and tag_re.fullmatch(tname):
-                        new_tags.append(tname)
-                    if semver_re.fullmatch(tname):
-                        ver = tuple(int(p) for p in tname[1:].split("."))
-                        if tsha == sha:
-                            new_vers.append(ver)
-                        if tsha == old:
-                            old_vers.append(ver)
-                if not new_tags:
-                    return f"{owner}/{name}@{sha[:12]} is not a tagged v{major} release", head
-                if old_vers and (not new_vers or max(new_vers) < max(old_vers)):
-                    return f"{owner}/{name}@{sha[:12]}: the pin must not downgrade", head
-            else:
-                return f"{owner}/{name}@{sha[:12]}: owner is not allowlisted", head
+        why = _verify_pin_moves(fetch, moves)
+        if why:
+            return why, head
         return None, head
     except Exception as exc:  # fail closed on anything at all
         return f"could not read the PR: {str(exc)[:120]}", ""

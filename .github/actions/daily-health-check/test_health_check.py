@@ -1372,15 +1372,26 @@ def test_a_dependabot_infra_commons_pin_bump_is_approved_and_merged(dependabot_h
     assert result["approved"] == 1
 
 
-@pytest.mark.parametrize("tok_tags,merged,skipped", [
+@pytest.mark.parametrize("tok_tags,tok_rel,merged,skipped", [
     ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
-      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}], [7], 0),
-    ([], [], 1),
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
+     {"tag_name": "v3.5.0", "published_at": "2026-01-01T00:00:00Z",
+      "draft": False, "prerelease": False}, [7], 0),
+    ([], None, [], 1),
     ([{"name": "v3.4.0", "commit": {"sha": "b" * 40}},
-      {"name": "v3.5.0", "commit": {"sha": "a" * 40}}], [], 1),
+      {"name": "v3.5.0", "commit": {"sha": "a" * 40}}], None, [], 1),
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}}], None, [], 1),
+    ([{"name": "v3", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}], None, [], 1),
+    ([{"name": "v3.5.0", "commit": {"sha": "b" * 40}},
+      {"name": "v3.4.0", "commit": {"sha": "a" * 40}}],
+     {"tag_name": "v3.5.0",
+      "published_at": (hc.datetime.now(hc.timezone.utc) - hc.timedelta(hours=12))
+      .isoformat().replace("+00:00", "Z"),
+      "draft": False, "prerelease": False}, [], 1),
 ])
 def test_a_dependabot_official_action_bump_checks_tags(
-        dependabot_harness, tok_tags, merged, skipped):
+        dependabot_harness, tok_tags, tok_rel, merged, skipped):
     ext_files = [
         {"filename": ".github/workflows/security.yml", "status": "modified", "patch":
          f"@@ -1 +1 @@\n-    uses: actions/create-github-app-token@{'a' * 40} # v3.4.0\n"
@@ -1391,9 +1402,14 @@ def test_a_dependabot_official_action_bump_checks_tags(
     ]
     _pin_bump(dependabot_harness, files=ext_files)
     dependabot_harness["api"]["repos/actions/create-github-app-token/tags?per_page=100"] = tok_tags
+    dependabot_harness["api"]["repos/actions/create-github-app-token/releases/tags/v3.5.0"] = tok_rel
     dependabot_harness["api"]["repos/azure/login/tags?per_page=100"] = [
         {"name": "v3", "commit": {"sha": "b" * 40}},
-        {"name": "v3.1.1", "commit": {"sha": "b" * 40}}]
+        {"name": "v3.1.1", "commit": {"sha": "b" * 40}},
+        {"name": "v3.1.0", "commit": {"sha": "a" * 40}}]
+    dependabot_harness["api"]["repos/azure/login/releases/tags/v3.1.1"] = {
+        "tag_name": "v3.1.1", "published_at": "2026-01-01T00:00:00Z",
+        "draft": False, "prerelease": False}
     result = hc.triage_dependabot_prs("o/r", "u", dry_run=False)
     assert dependabot_harness["merged"] == merged
     assert result["skipped_workflow_files"] == skipped
