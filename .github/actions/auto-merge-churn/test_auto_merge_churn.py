@@ -361,6 +361,75 @@ def test_ineligible_pr_with_dismissed_our_approval_still_disables_auto_merge(mon
     assert not any("/dismissals" in a for c in calls for a in c)
 
 
+def _paged_view(files, *, head=HEAD, armed=None, pages=None, fail_page=None):
+    def gh_json(*args):
+        if args[:2] == ("pr", "view"):
+            return {"files": [{"path": f} for f in files], "labels": [],
+                    "headRefOid": head, "autoMergeRequest": armed}
+        if args[0] == "api":
+            path = args[1]
+            page = 1
+            if "&page=" in path:
+                page = int(path.split("&page=")[1])
+            if fail_page == page:
+                raise churn.subprocess.CalledProcessError(1, ["gh", *args], output="", stderr="HTTP 502")
+            return list(pages.get(page, []))
+        raise AssertionError(f"unexpected gh_json: {args}")
+    return gh_json
+
+
+@pytest.mark.parametrize("our_state,expect_dismiss", [("APPROVED", True), ("DISMISSED", False)])
+def test_revoke_paginates_to_find_our_review_on_page_2(monkeypatch, our_state, expect_dismiss):
+    _set_main_env(monkeypatch)
+    page1 = [_approval(i, body="LGTM", user_type="User") for i in range(1, 101)]
+    page2 = [_approval(101, state=our_state)]
+    monkeypatch.setattr(churn, "gh_json",
+                        _paged_view(["src/app.py"], armed={"enabledAt": "x"},
+                                    pages={1: page1, 2: page2}))
+    calls = _record(monkeypatch)
+    churn.main()
+    assert any("--disable-auto" in c for c in calls)
+    assert any("/dismissals" in a for c in calls for a in c) is expect_dismiss
+
+
+def test_revoke_paginates_and_leaves_foreign_auto_merge_untouched(monkeypatch, capsys):
+    _set_main_env(monkeypatch)
+    page1 = [_approval(i, body="LGTM", user_type="User") for i in range(1, 101)]
+    page2 = [_approval(i, body="LGTM", user_type="User") for i in range(101, 106)]
+    monkeypatch.setattr(churn, "gh_json",
+                        _paged_view(["src/app.py"], armed={"enabledAt": "x"},
+                                    pages={1: page1, 2: page2}))
+    calls = _record(monkeypatch)
+    churn.main()
+    assert calls == []
+    assert "leaving it untouched" in capsys.readouterr().out
+
+
+def test_revoke_disables_auto_merge_fail_closed_when_reviews_truncated(monkeypatch, capsys):
+    _set_main_env(monkeypatch)
+    full_page = [_approval(i, body="LGTM", user_type="User") for i in range(1, 101)]
+    pages = {p: full_page for p in range(1, churn.MAX_REVIEW_PAGES + 1)}
+    monkeypatch.setattr(churn, "gh_json",
+                        _paged_view(["src/app.py"], armed={"enabledAt": "x"}, pages=pages))
+    calls = _record(monkeypatch)
+    churn.main()
+    assert any("--disable-auto" in c for c in calls)
+    assert "fail-closed" in capsys.readouterr().out
+
+
+def test_revoke_disables_auto_merge_and_exits_nonzero_on_page_2_error(monkeypatch):
+    _set_main_env(monkeypatch)
+    page1 = [_approval(i, body="LGTM", user_type="User") for i in range(1, 101)]
+    monkeypatch.setattr(churn, "gh_json",
+                        _paged_view(["src/app.py"], armed={"enabledAt": "x"},
+                                    pages={1: page1}, fail_page=2))
+    calls = _record(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        churn.main()
+    assert exc.value.code == 1
+    assert any("--disable-auto" in c for c in calls)
+
+
 @pytest.mark.parametrize("failing", ["/dismissals", "--disable-auto"])
 def test_a_revoke_that_fails_exits_non_zero(monkeypatch, failing):
     _set_main_env(monkeypatch)
